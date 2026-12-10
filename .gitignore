@@ -1,0 +1,11 @@
+# Node 运行时（87MB，随 Releases 提供，不入库）
+scripts/runtime/
+
+# 本地构建与发布产物
+.release/
+
+# 备份 / 日志 / 本地临时文件
+*.bak-*
+*.log
+fw-rules-result.txt
+.claude/
