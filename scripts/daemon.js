@@ -42,6 +42,7 @@ const {
   parseCimProcessResult,
   resolveWindowsExecutable,
   sameWindowsPath,
+  windowsInstallRoot,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
 } = require('./windows-process-boundary.js');
@@ -439,8 +440,30 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 //         扩展宿主 indexCache（TTL 5min）不因外部写 index.json 失效，侧边栏
 //         此前要等缓存过期或重启才显示同步的会话。
 // 1.2.11：账号切换刷新只依赖页面重载与同步完成后的列表刷新，避免官方列表重复合并。
-const DAEMON_VERSION = '1.2.11';
-const DAEMON_BUILD_ID = 'release-1.2.11-20261001-account-reload-list-codebuddy-pr345';
+// 1.2.12：WorkBuddy 5.13+ 页面 URL 携带 accountSnapshot/wbSeedToken；Page.reload
+//         会沿用旧种子并可能把内存身份写回 auth。检测到种子时改为退出→写文件→重启。
+// 1.2.13：Windows 自定义安装路径（.../WorkBuddy/versions/<ver>/）补齐 CDP 归属判定；
+//         账号种子检测增加 /json/list 与缓存 URL 兜底；版本目录 WorkBuddy-app.exe
+//         纳入进程识别，避免冷切换无法退出/重启。
+// 1.2.14：5.13+ accountSnapshot 切换改为「写 auth → Page.navigate 去种子」就地换号，
+//         避免退出/重启；导航失败才回退冷切换。解决侧栏仍显示旧昵称的问题。
+// 1.2.15：切换前清理 sessionStorage auth.observation / logged_in_uid；无种子时也不再
+//         只用 Page.reload（会留下旧侧栏昵称）。
+// 1.2.16：换号经 about:blank + 新文档预清脚本，避免同 origin sessionStorage 被旧
+//         React 状态写回，导致侧栏仍显示上一个昵称。
+// 1.2.17：5.13 主进程会把旧 auth.observation 写回 sessionStorage，就地导航无效。
+//         改回冷切换，并在退出后删除 Chromium Session Storage，避免侧栏昵称残留。
+// 1.2.18：切换写回 auth 时把目标账号挪到 accounts/allAccounts 首位并标 lastLogin，
+//         修复 5.13 启动数秒后侧栏又跳回列表第一项旧账号的问题。
+// 1.2.19：切换时改写/清理 auth 旁路 observation.json；5.13 启动会读它恢复侧栏昵称。
+// 1.2.20：5.13 运行时登录态在 ~/.workbuddy/auth，切换时与 CodeBuddyExtension 双写并同步
+//         observation；只写扩展目录时左下角会一直显示旧账号。
+// 1.2.21：切换时同步写入 account-snapshot.json，并优先「写文件 + CDP 就地导航」换号
+//         （带新 accountSnapshot / sessionStorage），失败才回退冷重启。
+// 1.2.22：会话同步加速——默认并发 8（可用 WBSWITCH_AUTO_COPY_CONCURRENCY）、
+//         projects 列表缓存、meta 紧凑写入、非活跃会话跳过冲突退避。
+const DAEMON_VERSION = '1.2.22';
+const DAEMON_BUILD_ID = 'community-1.2.22-20261211-sync-speed';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
@@ -2509,9 +2532,8 @@ async function cdpLoop() {
   }
 }
 
-async function reloadWorkBuddyPage(options = {}) {
-  if (!cdp.connected) throw new Error('CDP 未连接，无法自动刷新窗口');
-  const withTimeout = (promise, ms, label) => new Promise((resolve, reject) => {
+function withCdpTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
     let settled = false;
     const timer = setTimeout(() => {
       if (settled) return;
@@ -2530,16 +2552,20 @@ async function reloadWorkBuddyPage(options = {}) {
       reject(error);
     });
   });
+}
+
+async function reloadWorkBuddyPage(options = {}) {
+  if (!cdp.connected) throw new Error('CDP 未连接，无法自动刷新窗口');
   let frameId = null;
   try {
-    const tree = await withTimeout(cdpSend('Page.getFrameTree'), 10000, '读取 WorkBuddy 页面状态');
+    const tree = await withCdpTimeout(cdpSend('Page.getFrameTree'), 10000, '读取 WorkBuddy 页面状态');
     frameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id;
   } catch (error) {
     log(`[cdp] 获取主页面 frame 失败，将在页面加载完成后注入: ${error.message}`);
   }
   const pending = armPendingReloadInjection(frameId);
   try {
-    await withTimeout(cdpSend('Page.reload', { ignoreCache: false }), 10000, '刷新 WorkBuddy 页面');
+    await withCdpTimeout(cdpSend('Page.reload', { ignoreCache: false }), 10000, '刷新 WorkBuddy 页面');
     if (options.waitForInjection === false) return true;
     const mounted = await pending.ready;
     if (!mounted) log('[cdp] 页面重载后组件未在 5 秒内确认挂载，继续后台流程');
@@ -2548,6 +2574,376 @@ async function reloadWorkBuddyPage(options = {}) {
     settlePendingReloadInjection(pending, false);
     throw error;
   }
+}
+
+/** 从当前页面 URL 去掉 accountSnapshot/wbSeedToken，保留 locale。 */
+function stripAccountSeedFromUrl(url) {
+  const value = String(url || '');
+  const match = value.match(/^(file:\/\/\/[^?#]+\.html)/i) || value.match(/^(https?:\/\/[^?#]+\.html)/i);
+  if (!match) return '';
+  let locale = 'zh-CN';
+  try {
+    const parsed = new URL(value);
+    locale = parsed.searchParams.get('locale') || locale;
+  } catch (_) {
+    const m = value.match(/[?&]locale=([^&]+)/i);
+    if (m) {
+      try { locale = decodeURIComponent(m[1]); } catch (_) { locale = m[1]; }
+    }
+  }
+  return match[1] + '?locale=' + encodeURIComponent(locale);
+}
+
+async function resolveWorkBuddyPageUrl() {
+  if (cdp.targetUrl) return cdp.targetUrl;
+  if (cdp.connected) {
+    try {
+      const evaluated = await cdpSend('Runtime.evaluate', { expression: 'location.href', returnByValue: true });
+      const href = evaluated && evaluated.result && evaluated.result.value;
+      if (href) return String(href);
+    } catch (_) { /* 继续 HTTP 兜底 */ }
+  }
+  try {
+    const port = cdp.port || await findCdpEndpoint();
+    if (!port) return '';
+    const listRes = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) });
+    const list = await listRes.json();
+    const page = (Array.isArray(list) ? list : []).find((target) =>
+      target && target.type === 'page' && /index\.html/i.test(String(target.url || ''))
+    );
+    return page && page.url ? String(page.url) : '';
+  } catch (_) {
+    return '';
+  }
+}
+
+/**
+ * WorkBuddy 退出后清理 Chromium Session Storage。
+ * 5.13 会把 auth.observation 持久化到 ~/.workbuddy/app/session/Session Storage；
+ * 不删的话，重启后侧栏仍显示上一个账号昵称。
+ */
+function clearWorkBuddyPersistedSessionStorage() {
+  const roots = [];
+  if (PROFILE && PROFILE.dataRoot) roots.push(path.join(PROFILE.dataRoot, 'app', 'session'));
+  roots.push(path.join(os.homedir(), '.workbuddy', 'app', 'session'));
+  roots.push(path.join(os.homedir(), '.workbuddy-ai', 'app', 'session'));
+  const seen = new Set();
+  let cleared = 0;
+  for (const root of roots) {
+    const dir = path.join(root, 'Session Storage');
+    const key = path.resolve(dir).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (!fs.existsSync(dir)) continue;
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+      cleared += 1;
+      log('[switch] 已清除持久化 Session Storage: ' + dir);
+    } catch (error) {
+      log('[switch] 清除 Session Storage 失败: ' + dir + ' — ' + error.message);
+    }
+  }
+  return cleared;
+}
+
+/**
+ * 清掉渲染进程里钉住旧账号的会话态。
+ * 5.13 即使 auth 文件已换、URL 无种子，sessionStorage 的
+ * workbuddy.auth.observation / logged_in_uid 仍会让侧栏显示旧昵称。
+ */
+async function clearWorkBuddyRendererAuthObservation() {
+  if (!cdp.connected) return false;
+  const result = await cdpSend('Runtime.evaluate', {
+    expression: `(function () {
+      var removed = [];
+      function sweep(store, prefix) {
+        if (!store) return;
+        var keys = [];
+        for (var i = 0; i < store.length; i++) {
+          var key = store.key(i);
+          if (!key) continue;
+          if (/auth\\.observation|logged_in_uid|accountSnapshot|wbSeedToken|user_auth_action/i.test(key)) keys.push(key);
+        }
+        for (var j = 0; j < keys.length; j++) {
+          try { store.removeItem(keys[j]); removed.push(prefix + keys[j]); } catch (_) {}
+        }
+      }
+      try { sweep(window.sessionStorage, 'sess:'); } catch (_) {}
+      try { sweep(window.localStorage, 'local:'); } catch (_) {}
+      return removed;
+    })()`,
+    returnByValue: true,
+  });
+  const removed = result && result.result && result.result.value;
+  if (Array.isArray(removed) && removed.length) {
+    log('[switch] 已清理渲染进程旧账号会话态: ' + removed.join(', '));
+  }
+  return true;
+}
+
+function buildAccountSnapshotForUrl(account) {
+  return {
+    version: 1,
+    uid: String(account && account.uid || ''),
+    nickname: String((account && account.nickname) || (account && account.uid) || ''),
+    type: typeof (account && account.type) === 'string' ? account.type : 'personal',
+    editionType: typeof (account && account.editionType) === 'string' ? account.editionType : 'free',
+    avatarUrl: typeof (account && account.avatarUrl) === 'string' ? account.avatarUrl : '',
+    isPro: !!(account && account.isPro),
+    isAdmin: !!(account && account.isAdmin),
+    oneidAccountId: typeof (account && account.oneidAccountId) === 'string' ? account.oneidAccountId : '',
+    showDefaultPermission: true,
+  };
+}
+
+function buildWorkBuddyUrlForAccount(baseUrl, account) {
+  const cleanBase = stripAccountSeedFromUrl(baseUrl);
+  if (!cleanBase || !account || !account.uid) return '';
+  const snap = buildAccountSnapshotForUrl(account);
+  const encoded = encodeURIComponent(encodeURIComponent(JSON.stringify(snap)));
+  return cleanBase + '&accountSnapshot=' + encoded + '&_wd=' + Date.now();
+}
+
+function buildNewDocumentAuthSeedScript(account) {
+  const uid = String(account && account.uid || '');
+  const type = typeof (account && account.type) === 'string' ? account.type : 'personal';
+  const observation = JSON.stringify({
+    version: 1,
+    identity: { userId: uid, accountType: type },
+    sessionId: 'wd-switch-' + Date.now().toString(36),
+    active: true,
+    updatedAt: Date.now(),
+    facts: [],
+  });
+  return `(function () {
+    function sweep(store) {
+      if (!store) return;
+      var keys = [];
+      for (var i = 0; i < store.length; i++) {
+        var key = store.key(i);
+        if (key && /auth\\.observation|logged_in_uid|accountSnapshot|wbSeedToken|user_auth_action/i.test(key)) keys.push(key);
+      }
+      for (var j = 0; j < keys.length; j++) { try { store.removeItem(keys[j]); } catch (_) {} }
+    }
+    try { sweep(window.sessionStorage); } catch (_) {}
+    try { sweep(window.localStorage); } catch (_) {}
+    try {
+      if (${JSON.stringify(uid)}) {
+        sessionStorage.setItem('agents_user_auth_action_logged_in_uid', ${JSON.stringify(uid)});
+        sessionStorage.setItem('workbuddy.auth.observation.v1', ${JSON.stringify(observation)});
+      }
+    } catch (_) {}
+  })();`;
+}
+
+/**
+ * WorkBuddy 5.13+：写完 auth / observation / account-snapshot 后就地换号。
+ *   1) 清当前文档里的旧 auth.observation
+ *   2) 经 about:blank 丢掉同 origin sessionStorage
+ *   3) 新文档加载前写入目标账号 observation
+ *   4) 导航到带新 accountSnapshot 的 index.html（与官方切号一致，无需重启）
+ */
+async function navigateWorkBuddyAsAccount(account, options = {}) {
+  if (!cdp.connected) throw new Error('CDP 未连接，无法就地换号');
+  if (!account || !account.uid) throw new Error('就地换号缺少目标账号');
+  const currentUrl = await resolveWorkBuddyPageUrl();
+  if (!currentUrl) throw new Error('无法读取 WorkBuddy 页面地址');
+  const seeded = buildWorkBuddyUrlForAccount(currentUrl, account)
+    || buildWorkBuddyUrlForAccount(cdp.targetUrl, account);
+  if (!seeded) throw new Error('无法构造目标账号页面地址');
+
+  const seedScript = buildNewDocumentAuthSeedScript(account);
+
+  try {
+    await clearWorkBuddyRendererAuthObservation();
+  } catch (error) {
+    log('[switch] 清理当前文档会话态失败: ' + error.message);
+  }
+
+  let previewScriptId = null;
+  try {
+    const preview = await cdpSend('Page.addScriptToEvaluateOnNewDocument', { source: seedScript });
+    previewScriptId = preview && preview.identifier;
+  } catch (error) {
+    log('[switch] 注册新文档账号种子脚本失败: ' + error.message);
+  }
+
+  try {
+    log('[switch] 经 about:blank 丢弃旧会话后再进入新账号页面');
+    await withCdpTimeout(cdpSend('Page.navigate', { url: 'about:blank' }), 10000, '导航到空白页');
+    await sleep(250);
+  } catch (error) {
+    log('[switch] about:blank 过渡失败，继续直接导航: ' + error.message);
+  }
+
+  let frameId = null;
+  try {
+    const tree = await withCdpTimeout(cdpSend('Page.getFrameTree'), 10000, '读取 WorkBuddy 页面状态');
+    frameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id;
+  } catch (error) {
+    log(`[cdp] 获取主页面 frame 失败，将在就地换号后注入: ${error.message}`);
+  }
+  const pending = armPendingReloadInjection(frameId);
+  try {
+    log('[switch] 就地换号导航: ' + account.nickname + ' (' + account.uid + ')');
+    await withCdpTimeout(cdpSend('Page.navigate', { url: seeded }), 10000, '就地换号导航');
+    if (options.waitForInjection === false) {
+      if (previewScriptId) {
+        try { await cdpSend('Page.removeScriptToEvaluateOnNewDocument', { identifier: previewScriptId }); } catch (_) {}
+      }
+      return true;
+    }
+    const mounted = await pending.ready;
+    if (!mounted) log('[cdp] 就地换号后组件未在 5 秒内确认挂载，继续后台流程');
+    if (previewScriptId) {
+      try { await cdpSend('Page.removeScriptToEvaluateOnNewDocument', { identifier: previewScriptId }); } catch (_) {}
+    }
+    return mounted;
+  } catch (error) {
+    settlePendingReloadInjection(pending, false);
+    if (previewScriptId) {
+      try { await cdpSend('Page.removeScriptToEvaluateOnNewDocument', { identifier: previewScriptId }); } catch (_) {}
+    }
+    throw error;
+  }
+}
+
+/** @deprecated 保留给旧调用；新逻辑走 navigateWorkBuddyAsAccount */
+async function navigateWorkBuddyWithoutAccountSeed(options = {}) {
+  if (!cdp.connected) throw new Error('CDP 未连接，无法无种子导航');
+  const currentUrl = await resolveWorkBuddyPageUrl();
+  if (!currentUrl) throw new Error('无法读取 WorkBuddy 页面地址');
+  const cleanBase = stripAccountSeedFromUrl(currentUrl) || stripAccountSeedFromUrl(cdp.targetUrl);
+  if (!cleanBase) throw new Error('无法构造无种子页面地址');
+  const clean = cleanBase + (cleanBase.indexOf('?') >= 0 ? '&' : '?') + '_wd=' + Date.now();
+
+  const clearScript = `(function () {
+    function sweep(store) {
+      if (!store) return;
+      var keys = [];
+      for (var i = 0; i < store.length; i++) {
+        var key = store.key(i);
+        if (key && /auth\\.observation|logged_in_uid|accountSnapshot|wbSeedToken|user_auth_action/i.test(key)) keys.push(key);
+      }
+      for (var j = 0; j < keys.length; j++) { try { store.removeItem(keys[j]); } catch (_) {} }
+    }
+    try { sweep(window.sessionStorage); } catch (_) {}
+    try { sweep(window.localStorage); } catch (_) {}
+  })();`;
+
+  try {
+    await clearWorkBuddyRendererAuthObservation();
+  } catch (error) {
+    log('[switch] 清理当前文档会话态失败: ' + error.message);
+  }
+
+  let previewScriptId = null;
+  try {
+    const preview = await cdpSend('Page.addScriptToEvaluateOnNewDocument', { source: clearScript });
+    previewScriptId = preview && preview.identifier;
+  } catch (error) {
+    log('[switch] 注册新文档清理脚本失败: ' + error.message);
+  }
+
+  try {
+    log('[switch] 经 about:blank 丢弃旧会话后再进入新账号页面');
+    await withCdpTimeout(cdpSend('Page.navigate', { url: 'about:blank' }), 10000, '导航到空白页');
+    await sleep(250);
+  } catch (error) {
+    log('[switch] about:blank 过渡失败，继续直接导航: ' + error.message);
+  }
+
+  let frameId = null;
+  try {
+    const tree = await withCdpTimeout(cdpSend('Page.getFrameTree'), 10000, '读取 WorkBuddy 页面状态');
+    frameId = tree && tree.frameTree && tree.frameTree.frame && tree.frameTree.frame.id;
+  } catch (error) {
+    log(`[cdp] 获取主页面 frame 失败，将在无种子导航后注入: ${error.message}`);
+  }
+  const pending = armPendingReloadInjection(frameId);
+  try {
+    log('[switch] 无种子导航: ' + clean);
+    await withCdpTimeout(cdpSend('Page.navigate', { url: clean }), 10000, '无种子导航');
+    if (options.waitForInjection === false) {
+      if (previewScriptId) {
+        try { await cdpSend('Page.removeScriptToEvaluateOnNewDocument', { identifier: previewScriptId }); } catch (_) {}
+      }
+      return true;
+    }
+    const mounted = await pending.ready;
+    if (!mounted) log('[cdp] 无种子导航后组件未在 5 秒内确认挂载，继续后台流程');
+    if (previewScriptId) {
+      try { await cdpSend('Page.removeScriptToEvaluateOnNewDocument', { identifier: previewScriptId }); } catch (_) {}
+    }
+    return mounted;
+  } catch (error) {
+    settlePendingReloadInjection(pending, false);
+    if (previewScriptId) {
+      try { await cdpSend('Page.removeScriptToEvaluateOnNewDocument', { identifier: previewScriptId }); } catch (_) {}
+    }
+    throw error;
+  }
+}
+
+function urlHasAccountSeed(url) {
+  const value = String(url || '');
+  if (!value) return false;
+  try {
+    const parsed = new URL(value);
+    return !!(parsed.searchParams.get('accountSnapshot') || parsed.searchParams.get('wbSeedToken'));
+  } catch (_) {
+    return /[?&](?:accountSnapshot|wbSeedToken)=/i.test(value);
+  }
+}
+
+/** WorkBuddy 5.13+ 用 URL 种子固定当前展示账号；仅 Page.reload 无法换号。 */
+async function pageUsesAccountSeed() {
+  if (urlHasAccountSeed(cdp.targetUrl)) return true;
+  if (cdp.connected) {
+    try {
+      const evaluated = await cdpSend('Runtime.evaluate', {
+        expression: `(function () {
+          try {
+            var u = new URL(location.href);
+            return !!(u.searchParams.get('accountSnapshot') || u.searchParams.get('wbSeedToken'));
+          } catch (_) { return false; }
+        })()`,
+        returnByValue: true,
+      });
+      if (evaluated && evaluated.result && evaluated.result.value) return true;
+    } catch (_) { /* 继续走 HTTP 兜底 */ }
+  }
+  try {
+    const port = cdp.port || await findCdpEndpoint();
+    if (!port) return false;
+    const listRes = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(1500) });
+    const list = await listRes.json();
+    return (Array.isArray(list) ? list : []).some((target) =>
+      target && target.type === 'page' && urlHasAccountSeed(target.url)
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+function markCdpDisconnected() {
+  try { if (cdp.ws) cdp.ws.close(); } catch (_) {}
+  cdp.ws = null;
+  cdp.connected = false;
+  cdp.targetUrl = '';
+  cdp.targetTitle = '';
+}
+
+async function waitForWorkBuddyCdp(timeoutMs = 60000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      if (!cdp.connected) await connectCdp();
+      if (cdp.connected) return true;
+    } catch (_) {}
+    await sleep(400);
+  }
+  throw new Error('重启后等待 WorkBuddy CDP 超时');
 }
 
 const WORKBUDDY_TARGET = IS_WIN ? null : readWorkBuddyTarget({ dataDir: DATA_DIR, profileId: PROFILE.id });
@@ -2576,9 +2972,11 @@ const WORKBUDDY_APP_NAME = IS_WIN
 // 优先级：WBSWITCH_WORKBUDDY_BIN > 运行进程 Path > 注册表卸载项 > 常见路径
 let wbBinaryCache = null;
 const PROFILE_BINARY_NAMES = new Set((
-  PROFILE.binaryNames || (PROFILE.id === 'workbuddy-ai' ? ['workbuddyai.exe'] :
-    PROFILE.id === 'workbuddy-cn' ? ['workbuddy.exe'] : ['codebuddy.exe'])
+  PROFILE.binaryNames || (PROFILE.id === 'workbuddy-ai' ? ['workbuddyai.exe', 'workbuddyai-app.exe'] :
+    PROFILE.id === 'workbuddy-cn' ? ['workbuddy.exe', 'workbuddy-app.exe'] : ['codebuddy.exe'])
 ).map((name) => String(name).toLowerCase()));
+// 5.12+ 启动壳 WorkBuddy.exe 与真实 Electron 运行时 WorkBuddy-app.exe 不在同一目录。
+PROFILE_BINARY_NAMES.add(PROFILE.id === 'workbuddy-ai' ? 'workbuddyai-app.exe' : 'workbuddy-app.exe');
 function queryWindowsWorkBuddyProcesses() {
   const names = [...PROFILE_BINARY_NAMES].map((name) => `\"${name}\"`).join(',');
   const helper = path.join(__dirname, 'windows-process-boundary.ps1');
@@ -2593,6 +2991,40 @@ function queryWindowsWorkBuddyProcesses() {
   });
 }
 
+function resolveVersionedAppBinary(shellBinary) {
+  try {
+    const resolved = resolveWindowsExecutable(shellBinary);
+    const base = path.win32.basename(resolved).toLowerCase();
+    const appName = base === 'workbuddyai.exe' ? 'WorkBuddyAI-app.exe'
+      : base === 'workbuddy.exe' ? 'WorkBuddy-app.exe'
+        : '';
+    if (!appName) return resolved;
+    const versionsDir = path.join(path.win32.dirname(resolved), 'versions');
+    if (!fs.existsSync(versionsDir)) return resolved;
+    const parseVer = (name) => String(name).split('.').map((n) => parseInt(n, 10) || 0);
+    const dirs = fs.readdirSync(versionsDir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name)
+      .sort((a, b) => {
+        const pa = parseVer(a);
+        const pb = parseVer(b);
+        for (let i = 0; i < Math.max(pa.length, pb.length); i += 1) {
+          const diff = (pa[i] || 0) - (pb[i] || 0);
+          if (diff) return diff;
+        }
+        return 0;
+      })
+      .reverse();
+    for (const ver of dirs) {
+      const exe = path.join(versionsDir, ver, appName);
+      if (fs.existsSync(exe)) return resolveWindowsExecutable(exe);
+    }
+    return resolved;
+  } catch (_) {
+    return shellBinary;
+  }
+}
+
 function resolveWorkBuddyBinary() {
   if (!IS_WIN) return WORKBUDDY_BINARY;
   if (wbBinaryCache) return wbBinaryCache;
@@ -2600,7 +3032,7 @@ function resolveWorkBuddyBinary() {
     try {
       const candidate = String(p || '').trim().replace(/^"(.*)"(?:,\d+)?$/, '$1').replace(/,\d+$/, '');
       if (!candidate || !fs.existsSync(candidate)) return null;
-      const resolved = resolveWindowsExecutable(candidate);
+      const resolved = resolveVersionedAppBinary(candidate);
       const name = path.win32.basename(resolved).toLowerCase();
       return PROFILE_BINARY_NAMES.has(name) ? resolved : null;
     } catch (_) {
@@ -2628,7 +3060,7 @@ function resolveWorkBuddyBinary() {
   }
   if (configuredBin) {
     const sameConfiguredInstall = runningBin && PROFILE_BINARY_NAMES.has(path.win32.basename(runningBin).toLowerCase()) &&
-      sameWindowsPath(path.win32.dirname(runningBin), path.win32.dirname(configuredBin));
+      sameWindowsPath(windowsInstallRoot(runningBin), windowsInstallRoot(configuredBin));
     if (runningBin && !sameConfiguredInstall) {
       throw new Error('检测到当前 profile 正从另一安装目录运行，登录信息未修改');
     }
@@ -2761,8 +3193,10 @@ async function restoreWorkBuddyWindow(pid) {
 function verifiedWindowsWorkBuddyProcesses(binary) {
   if (!binary) throw new Error('未找到 WorkBuddy 可执行文件，无法验证运行中的进程');
   const processes = queryWindowsWorkBuddyProcesses();
+  // 官方版也传入 PROFILE_BINARY_NAMES：5.12+ 壳(WorkBuddy.exe)与运行时(WorkBuddy-app.exe)
+  // 需被同一安装根识别，否则冷切换会误判“进程不属于安装目录”。
   const verified = filterVerifiedWindowsProcesses(
-    binary, processes, fs.realpathSync.native, PROFILE.customTarget ? PROFILE_BINARY_NAMES : null
+    binary, processes, fs.realpathSync.native, PROFILE_BINARY_NAMES
   );
   if (processes.length !== verified.length) {
     throw new Error('存在当前 profile 进程，但没有进程属于已验证安装目录；登录信息未修改');
@@ -3515,9 +3949,30 @@ function automationSwitchAccount(account, options = {}) {
       releaseRendererReload = beginRendererReloadPriority();
       await preserveAccountSwitchTheme(uid);
       if (options.isCancelled && options.isCancelled()) throw new Error('任务已停止');
-      const acct = await switchAccountForProfile(uid);
+      let acct = await switchAccountForProfile(uid);
       pendingAutomationAccountSwitch = { account: { uid: acct.uid, nickname: acct.nickname } };
-      await reloadWorkBuddyPage();
+      let softDone = false;
+      if (!codeBuddyNative && cdp.connected) {
+        try {
+          await navigateWorkBuddyAsAccount(acct, { waitForInjection: false });
+          softDone = true;
+          log('[automation-switch] 已就地换号（无需重启）');
+        } catch (softError) {
+          log('[automation-switch] 就地换号失败，回退冷切换: ' + softError.message);
+        }
+      }
+      if (!softDone && !codeBuddyNative) {
+        log('[automation-switch] 冷切换：退出 → 重写登录 → 清 Session Storage → 重启');
+        await quitWorkBuddy();
+        markCdpDisconnected();
+        acct = await switchAccountForProfile(uid);
+        pendingAutomationAccountSwitch = { account: { uid: acct.uid, nickname: acct.nickname } };
+        clearWorkBuddyPersistedSessionStorage();
+        await relaunchWorkBuddy();
+        await waitForWorkBuddyCdp(60000);
+      } else if (!softDone) {
+        await reloadWorkBuddyPage();
+      }
       if (pendingAutomationAccountSwitch) {
         const switchEvent = pendingAutomationAccountSwitch;
         pendingAutomationAccountSwitch = null;
@@ -4462,12 +4917,27 @@ function sessionContentMtime(wbHome, sessionId) {
 
 // Yield between session pairs so renderer reloads and UI events can complete.
 async function yieldAutoCopyToRenderer(options = {}) {
-  await new Promise((resolve) => setImmediate(resolve));
-  if (options && options.waitForInjection === false) return;
   const reloadPriority = rendererReloadPriorityPromise;
-  if (reloadPriority) await reloadPriority;
   const pending = pendingReloadInjection;
+  const needsWait = !!(reloadPriority || (pending && !pending.settled));
+  // 无 UI 刷新等待时只做一次 setImmediate，避免每个会话都挂起一轮微任务链。
+  if (options && options.waitForInjection === false) {
+    await new Promise((resolve) => setImmediate(resolve));
+    return;
+  }
+  if (!needsWait && options && options.force !== true) {
+    await new Promise((resolve) => setImmediate(resolve));
+    return;
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  if (reloadPriority) await reloadPriority;
   if (pending && !pending.settled) await pending.ready;
+}
+
+function autoCopyConcurrency(planLength) {
+  const raw = parseInt(process.env.WBSWITCH_AUTO_COPY_CONCURRENCY || '', 10);
+  const configured = Number.isFinite(raw) && raw > 0 ? raw : 8;
+  return Math.min(16, Math.max(1, Math.min(configured, Math.max(1, planLength))));
 }
 
 const MAX_SESSION_EXPORT_FILES = 20000;
@@ -5205,7 +5675,9 @@ async function copySessionRecord(src, targetUid, options = {}) {
     const selection = await sessionSync.selectTargetSnapshot(left, targetIds, async id => {
       await yieldAutoCopyToRenderer();
       return readAndRepairSnapshot(id);
-    }, mapping && mapping.targetId);
+    }, mapping && mapping.targetId, {
+      conflictRetry: options.conflictRetry !== false,
+    });
     // A divergent source still needs to reach the destination. Publish it as
     // a new physical session in the same lineage, so later scans find it by
     // content and do not create another copy on every switch.
@@ -5702,11 +6174,11 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
     // full directory walk here: the old pre-scan doubled metadata I/O before
     // the per-session snapshot pass, especially on Windows with many files.
     job.totalBytes = null;
-    // Session snapshots are independent across lineages. A small worker pool
+    // Session snapshots are independent across lineages. A worker pool
     // prevents hundreds of "already equal" sessions from serialising all
-    // directory metadata I/O, while keeping the disk pressure bounded on
-    // lower-end Windows machines.
-    const concurrency = Math.min(4, Math.max(1, job.plan.length));
+    // directory metadata I/O. Default 8；可用 WBSWITCH_AUTO_COPY_CONCURRENCY 调整（1-16）。
+    const concurrency = autoCopyConcurrency(job.plan.length);
+    log(`[sessions-auto-copy] 开始同步 concurrency=${concurrency} plan=${job.plan.length}`);
     // The active conversation is still flushed by WorkBuddy for a short
     // period after account navigation. Give that one requested session a
     // bounded backoff retry window; ordinary sessions remain fail-fast.
@@ -5743,7 +6215,10 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
           failedFiles: 0,
           conflicts: 0,
         };
-        await yieldAutoCopyToRenderer();
+        // 每 8 个会话让一次事件循环；有页面刷新优先级时才完整等待注入。
+        if ((index & 7) === 0 || rendererReloadPriorityPromise || (pendingReloadInjection && !pendingReloadInjection.settled)) {
+          await yieldAutoCopyToRenderer({ force: !!(rendererReloadPriorityPromise || (pendingReloadInjection && !pendingReloadInjection.settled)) });
+        }
         try {
           // Keep this counter local to the session. Other workers may publish
           // bytes while this one is awaiting the copy, so a shared before/after
@@ -5756,6 +6231,8 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
             try {
               result = await copySessionRecord(src, targetUid, {
                 sourceUid, lineageId: src.lineageId, auto: true,
+                // 仅当前打开会话保留冲突退避；后台批量同步直接判定分支。
+                conflictRetry: !!activeSession,
                 onProgress: (progress) => {
                   const bytes = Math.max(0, Number(progress && progress.bytes) || 0);
                   reportedBytes += bytes;
@@ -5769,7 +6246,7 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
               copyAttempt++;
               log(`[sessions-auto-copy] 当前会话复制失败，${retryDelay}ms 后重试 attempt=${copyAttempt}: ${error.message}`);
               await new Promise((resolve) => setTimeout(resolve, retryDelay));
-              await yieldAutoCopyToRenderer();
+              await yieldAutoCopyToRenderer({ force: true });
             }
           }
           detail.status = result.status === 'partial' ? 'partial'
@@ -11487,32 +11964,71 @@ function handleApi(req, res) {
             currentConversationRow = { ...ownerRows[0], id: currentConversationId };
           }
         }
+        // WorkBuddy：优先就地换号（写 auth/observation/account-snapshot + CDP 导航带新种子），
+        // 与官方切号体验接近；失败再冷切换。CodeBuddy 走原生替换。
+        const wantReload = !!body.reload;
         if (sourceUid !== uid) await preserveAccountSwitchTheme(uid);
-        const acct = await switchAccountForProfile(uid);
+        let acct = await switchAccountForProfile(uid);
+        const written = currentAccount();
+        if (!written || String(written.uid) !== String(acct.uid)) {
+          throw new Error('登录文件写入后校验失败，已中止切换');
+        }
         const hint = acct.nativeSwitched ? '原生登录态已切换，无需重启客户端' : '登录文件已切换，请刷新窗口使新账号生效';
         let reloaded = false;
-        if (body.reload) {
+        let relaunched = false;
+        if (wantReload) {
           try {
             pendingAutomationAccountSwitch = { account: { uid: acct.uid, nickname: acct.nickname } };
-            // The user-facing switch must not wait for the injected panel's
-            // readiness promise (which can take the full 5s timeout on a slow
-            // renderer). The pending injection remains in place and the copy
-            // worker will yield on it before touching session files.
-            await reloadWorkBuddyPage({ waitForInjection: false });
-            reloaded = true;
-            log('[switch] 已通过 CDP 刷新 WorkBuddy 窗口');
-            // 某些 renderer 不发送 Page.loadEventFired；给正常 load 事件
-            // 留出时间后再兜底派发，避免在空白页面上启动自动化任务。
-            const fallbackNavigationSerial = mainFrameNavigationSerial;
-            setTimeout(() => {
-              if (!pendingAutomationAccountSwitch) return;
-              const switchEvent = pendingAutomationAccountSwitch;
-              pendingAutomationAccountSwitch = null;
-              dispatchAutomationEvent('pageReady', { navigationSerial: fallbackNavigationSerial, source: 'account-switch-fallback', account: switchEvent.account });
+            let softDone = false;
+            if (!codeBuddyNative && cdp.connected) {
+              try {
+                await navigateWorkBuddyAsAccount(acct, { waitForInjection: false });
+                softDone = true;
+                reloaded = true;
+                log('[switch] 已就地换号（无需重启）: ' + (acct.nickname || acct.uid));
+                const fallbackNavigationSerial = mainFrameNavigationSerial;
+                setTimeout(() => {
+                  if (!pendingAutomationAccountSwitch) return;
+                  const switchEvent = pendingAutomationAccountSwitch;
+                  pendingAutomationAccountSwitch = null;
+                  dispatchAutomationEvent('pageReady', { navigationSerial: fallbackNavigationSerial, source: 'account-switch-fallback', account: switchEvent.account });
+                }, 1500);
+              } catch (softError) {
+                log('[switch] 就地换号失败，回退冷切换: ' + softError.message);
+              }
+            }
+            if (!softDone && !codeBuddyNative) {
+              log('[switch] WorkBuddy 换号：退出进程 → 重写登录文件 → 清 Session Storage → 重启');
+              await quitWorkBuddy();
+              markCdpDisconnected();
+              // 退出前主进程可能把内存旧身份写回，冷切换前再写一次。
+              acct = await switchAccountForProfile(uid);
+              clearWorkBuddyPersistedSessionStorage();
+              await relaunchWorkBuddy();
+              relaunched = true;
+              log('[switch] 已退出并重启 WorkBuddy 以应用新账号');
+              const fallbackNavigationSerial = mainFrameNavigationSerial;
+              setTimeout(() => {
+                if (!pendingAutomationAccountSwitch) return;
+                const switchEvent = pendingAutomationAccountSwitch;
+                pendingAutomationAccountSwitch = null;
+                dispatchAutomationEvent('pageReady', { navigationSerial: fallbackNavigationSerial, source: 'account-switch-fallback', account: switchEvent.account });
+              }, 4000);
+            } else if (!softDone && codeBuddyNative && cdp.connected) {
+              await reloadWorkBuddyPage({ waitForInjection: false });
+              reloaded = true;
+              log('[switch] 已通过 CDP 刷新 WorkBuddy 窗口');
+              const fallbackNavigationSerial = mainFrameNavigationSerial;
+              setTimeout(() => {
+                if (!pendingAutomationAccountSwitch) return;
+                const switchEvent = pendingAutomationAccountSwitch;
+                pendingAutomationAccountSwitch = null;
+                dispatchAutomationEvent('pageReady', { navigationSerial: fallbackNavigationSerial, source: 'account-switch-fallback', account: switchEvent.account });
               }, 1500);
+            }
           } catch (e) {
             pendingAutomationAccountSwitch = null;
-            log(`[switch] CDP 刷新失败: ${e.message}`);
+            log(`[switch] ${relaunched ? '冷切换重启' : '就地换号'}失败: ${e.message}`);
           }
         }
         // 空间规则可能因切换前后的会话索引时序暂时无法生成初始计划，但规则本身仍需触发复制任务；
@@ -11534,8 +12050,11 @@ function handleApi(req, res) {
           uid: acct.uid,
           nickname: acct.nickname,
           reloaded,
+          relaunched,
           autoCopy: autoCopyJob ? { jobId: autoCopyJob.id, total: autoCopyJob.total, openSessionId: autoCopyJob.openSessionId || '' } : { total: 0 },
-          hint: reloaded ? '已切换并触发窗口刷新' : hint,
+          hint: relaunched
+            ? '已切换并重启 WorkBuddy（就地换号失败后的回退）'
+            : (reloaded ? '已就地切换账号（无需重启）' : hint),
         });
       } catch (e) {
         return json(res, 500, { ok: false, error: e.message });

@@ -14,6 +14,70 @@ const SYNC_BACKUP_DIR = /^sync-[A-Za-z0-9_-]+$/;
 const DEFAULT_SYNC_BACKUP_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const RUNTIME_IDENTITY_REPAIR = Symbol('runtime-identity-repair');
 const digest = bytes => crypto.createHash('sha256').update(bytes).digest('hex');
+/** projects/ 目录名列表缓存：同一次同步会反复扫，mtime 不变则复用。 */
+const projectsDirNameCache = new Map();
+
+async function listProjectDirectoryNames(projectsPath) {
+  let stat;
+  try {
+    stat = await fs.promises.lstat(projectsPath);
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return [];
+  const key = path.resolve(projectsPath);
+  const hit = projectsDirNameCache.get(key);
+  if (hit && hit.mtimeMs === stat.mtimeMs && hit.ctimeMs === stat.ctimeMs && hit.size === stat.size) {
+    return hit.names;
+  }
+  const names = [];
+  for (const entry of await fs.promises.readdir(projectsPath, { withFileTypes: true })) {
+    if (entry.isDirectory()) names.push(entry.name);
+  }
+  projectsDirNameCache.set(key, {
+    mtimeMs: stat.mtimeMs,
+    ctimeMs: stat.ctimeMs,
+    size: stat.size,
+    names,
+  });
+  if (projectsDirNameCache.size > 16) {
+    const oldest = projectsDirNameCache.keys().next().value;
+    projectsDirNameCache.delete(oldest);
+  }
+  return names;
+}
+
+function listProjectDirectoryNamesSync(projectsPath) {
+  let stat;
+  try {
+    stat = fs.lstatSync(projectsPath);
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+  if (!stat.isDirectory() || stat.isSymbolicLink()) return [];
+  const key = path.resolve(projectsPath);
+  const hit = projectsDirNameCache.get(key);
+  if (hit && hit.mtimeMs === stat.mtimeMs && hit.ctimeMs === stat.ctimeMs && hit.size === stat.size) {
+    return hit.names;
+  }
+  const names = [];
+  for (const entry of fs.readdirSync(projectsPath, { withFileTypes: true })) {
+    if (entry.isDirectory()) names.push(entry.name);
+  }
+  projectsDirNameCache.set(key, {
+    mtimeMs: stat.mtimeMs,
+    ctimeMs: stat.ctimeMs,
+    size: stat.size,
+    names,
+  });
+  if (projectsDirNameCache.size > 16) {
+    const oldest = projectsDirNameCache.keys().next().value;
+    projectsDirNameCache.delete(oldest);
+  }
+  return names;
+}
 
 // WorkBuddy appends session-meta lifecycle records when a conversation is
 // opened or restored. Their generated id, session id and timestamp describe
@@ -107,11 +171,11 @@ async function readSessionSizes(root, ids) {
   let projects;
   try {
     const info = await base('projects');
-    projects = info ? (await fs.promises.readdir(path.join(root, 'projects'), { withFileTypes: true })).filter(entry => entry.isDirectory()).map(entry => entry.name) : [];
+    projects = info ? await listProjectDirectoryNames(path.join(root, 'projects')) : [];
   } catch (_) { return new Map(ids.map(id => [id, null])); }
   const queue = Array.from(new Set(ids));
   let next = 0;
-  await Promise.all(Array.from({ length: Math.min(4, queue.length) }, async () => {
+  await Promise.all(Array.from({ length: Math.min(8, queue.length) }, async () => {
     while (next < queue.length) {
       const id = queue[next++];
       try {
@@ -232,14 +296,9 @@ function readSnapshot(root, id, aliases = [], cache = null) {
   }
   const projects = safePathFast('projects');
   if (projects) {
-    let projectsStat;
-    try { projectsStat = fs.lstatSync(projects); } catch (error) { if (error.code === 'ENOENT') projectsStat = null; else throw error; }
-    if (projectsStat && projectsStat.isDirectory() && !projectsStat.isSymbolicLink()) {
-      for (const entry of fs.readdirSync(projects, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        visit('projects/' + entry.name + '/' + id + '.jsonl', 'projects/' + entry.name + '/__session__.jsonl');
-        visit('projects/' + entry.name + '/' + id, 'projects/' + entry.name + '/__session__');
-      }
+    for (const name of listProjectDirectoryNamesSync(projects)) {
+      visit('projects/' + name + '/' + id + '.jsonl', 'projects/' + name + '/__session__.jsonl');
+      visit('projects/' + name + '/' + id, 'projects/' + name + '/__session__');
     }
   }
   for (const prefix of ['workspace/sessions', 'tasks', 'file-history']) visit(prefix + '/' + id, prefix + '/__session__');
@@ -455,13 +514,9 @@ async function readSnapshotAsync(root, id, aliases = [], cache = null) {
 
   const projects = path.join(root, 'projects');
   try {
-    const projectsStat = await fs.promises.lstat(projects);
-    if (projectsStat.isDirectory() && !projectsStat.isSymbolicLink()) {
-      for (const entry of await fs.promises.readdir(projects, { withFileTypes: true })) {
-        if (!entry.isDirectory()) continue;
-        await visit('projects/' + entry.name + '/' + id + '.jsonl', 'projects/' + entry.name + '/__session__.jsonl');
-        await visit('projects/' + entry.name + '/' + id, 'projects/' + entry.name + '/__session__');
-      }
+    for (const name of await listProjectDirectoryNames(projects)) {
+      await visit('projects/' + name + '/' + id + '.jsonl', 'projects/' + name + '/__session__.jsonl');
+      await visit('projects/' + name + '/' + id, 'projects/' + name + '/__session__');
     }
   } catch (error) { if (error.code !== 'ENOENT') throw error; }
   for (const prefix of ['workspace/sessions', 'tasks', 'file-history']) await visit(prefix + '/' + id, prefix + '/__session__');
@@ -624,12 +679,16 @@ function compareSnapshots(left, right) {
 // Legacy copies can leave several physical sessions in the target account.
 // Choose by complete content, never by timestamps or the mapping alone. Keep
 // only hashes while scanning, so duplicate workspaces do not accumulate in RAM.
-async function selectTargetSnapshot(source, targetIds, readTarget, preferredId) {
+async function selectTargetSnapshot(source, targetIds, readTarget, preferredId, options = {}) {
   const ordered = [...new Set(targetIds)].sort((a, b) => {
     if (a === preferredId) return -1;
     if (b === preferredId) return 1;
     return a < b ? -1 : a > b ? 1 : 0;
   });
+  // 批量后台同步不需要为瞬时冲突固定等满 700ms；仅当前打开会话保留退避。
+  const conflictRetryDelays = options && options.conflictRetry === false
+    ? []
+    : (Array.isArray(options && options.conflictRetryDelays) ? options.conflictRetryDelays : [100, 200, 400]);
   const repairs = [], ancestors = [], descendants = [], errors = [];
   for (const id of ordered) {
     try {
@@ -639,8 +698,8 @@ async function selectTargetSnapshot(source, targetIds, readTarget, preferredId) 
       // projection is still settling. A single conflict sample is not enough
       // evidence of an independent branch: retry the same target before the
       // caller allocates a new physical session id.
-      if (comparison.kind === 'conflict') {
-        for (const delayMs of [100, 200, 400]) {
+      if (comparison.kind === 'conflict' && conflictRetryDelays.length) {
+        for (const delayMs of conflictRetryDelays) {
           await new Promise(resolve => setTimeout(resolve, delayMs));
           try {
             const retry = await readTarget(id);
@@ -1005,7 +1064,12 @@ async function applySnapshotAsync(source, target, options) {
     await fs.promises.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
     await fs.promises.copyFile(file.sourcePath, filePath, fs.constants.COPYFILE_EXCL);
     await fs.promises.chmod(filePath, 0o600);
-    if ((await hashFileAsync(filePath)).hash !== file.hash) throw Error('会话备份校验失败');
+    const backupStat = await fs.promises.stat(filePath);
+    if (backupStat.size !== file.size) throw Error('会话备份校验失败');
+    // 大文件本地 copyFile 后再全量哈希成本很高；尺寸一致即可，正式发布仍有校验。
+    if (file.size <= 2 * 1024 * 1024 && (await hashFileAsync(filePath)).hash !== file.hash) {
+      throw Error('会话备份校验失败');
+    }
   }
   const journal = {
     version: 1, sourceId: source.id, targetId: target.id, status: 'prepared', metadata: options.metadata || null,
@@ -1050,7 +1114,11 @@ async function applySnapshotAsync(source, target, options) {
           );
           else if (change.bytes) await fs.promises.writeFile(staged, change.bytes, { mode: change.mode || 0o600, flag: 'wx' });
           else await fs.promises.copyFile(change.sourceFile.sourcePath, staged, fs.constants.COPYFILE_EXCL);
-          if ((await hashFileAsync(staged)).hash !== change.hash) throw Error('会话文件校验失败');
+          const stagedStat = await fs.promises.stat(staged);
+          if (stagedStat.size !== change.size) throw Error('会话文件校验失败');
+          // 大文件本地直拷后跳过二次全量哈希；verifyPublished 仍会核对目标。
+          const mustHash = change.rebind || change.bytes || change.size <= 2 * 1024 * 1024;
+          if (mustHash && (await hashFileAsync(staged)).hash !== change.hash) throw Error('会话文件校验失败');
           await fs.promises.chmod(staged, change.mode || 0o600);
           await fs.promises.utimes(staged, new Date(change.mtimeMs), new Date(change.mtimeMs));
           await fs.promises.rename(staged, file);

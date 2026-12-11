@@ -6,7 +6,9 @@ const { spawnSync } = require('child_process');
 
 const ALLOWED_WORKBUDDY_PROCESS_NAMES = new Set([
   'workbuddy.exe',
+  'workbuddy-app.exe',
   'workbuddyai.exe',
+  'workbuddyai-app.exe',
   'codebuddy.exe',
 ]);
 
@@ -139,6 +141,18 @@ function sameWindowsPath(a, b) {
     path.win32.normalize(String(b)).replace(/[\\/]+$/, '').toLowerCase();
 }
 
+/** WorkBuddy 5.12+：壳在安装根，Electron 运行时在 versions/<ver>/。 */
+function windowsInstallRoot(executable) {
+  const file = path.win32.normalize(String(executable || '')).replace(/[\\/]+$/, '');
+  if (!file) return '';
+  const dir = path.win32.dirname(file);
+  const parent = path.win32.dirname(dir);
+  if (path.win32.basename(parent).toLowerCase() === 'versions') {
+    return path.win32.dirname(parent);
+  }
+  return dir;
+}
+
 function resolveWindowsCommandToken(value, realpath = fs.realpathSync.native) {
   if (typeof value !== 'string' || !value || value !== value.trim() || /[\r\n\0]/.test(value)) {
     throw new Error('Windows command token path contains leading, trailing, or control whitespace');
@@ -204,7 +218,9 @@ function filterVerifiedWindowsProcesses(expectedBinary, processes, realpath = fs
     if (path.win32.basename(executable).toLowerCase() !== name) {
       throw new Error(`Executable name does not match CIM Name for PID ${process.ProcessId}`);
     }
-    if (!sameWindowsPath(path.win32.dirname(executable), expectedDir)) continue;
+    const sameDir = sameWindowsPath(path.win32.dirname(executable), expectedDir);
+    const sameInstall = sameWindowsPath(windowsInstallRoot(executable), windowsInstallRoot(expected));
+    if (!sameDir && !sameInstall) continue;
     verified.push({ ...process, ExecutablePath: executable });
   }
   return verified;
@@ -404,6 +420,7 @@ module.exports = {
   parseCimProcessResult,
   resolveWindowsExecutable,
   sameWindowsPath,
+  windowsInstallRoot,
   selectRunningProfileBinary,
   selectPreferredDiscoveredBinary,
   selectUniqueDiscoveredBinary,

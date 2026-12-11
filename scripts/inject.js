@@ -16021,11 +16021,18 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var checkinBadge = checkinBadgeHtml(a);
         var modelRateLimitBadge = typeof modelRateLimitBadgeHtml === 'function' ? modelRateLimitBadgeHtml(a) : '';
         var invalidAuthBadge = a.authValid === false ? '<span class="wbs-badge wbs-auth-invalid">认证数据无效</span>' : '';
-        // 当前登录账号隐藏操作；认证已过期的账号保留删除，但隐藏切换，避免进入登录页。
-        var expired = isIdentityExpired(a);
+        // 当前账号隐藏操作。身份过期时「切换」无效（服务端会话已死），改为「重新登录」；
+        // 认证数据损坏则只保留删除。
+        var identityExpired = isIdentityExpired(a) || !!a.creditExpired;
+        var actionBtn = '';
+        if (!isCur && a.authValid !== false) {
+          actionBtn = identityExpired
+            ? '<button class="wbs-icon-btn wbs-acc-relogin" type="button" title="重新登录" data-uid="' + escAttr(a.uid) + '" data-name="' + escAttr(a.nickname || '未命名') + '" data-phone="' + escAttr(a.phone || '') + '">' + LOGOUT_SVG + '</button>'
+            : '<button class="wbs-icon-btn wbs-acc-switch" type="button" title="切换" data-uid="' + escAttr(a.uid) + '" data-name="' + escAttr(a.nickname || '未命名') + '">' + SWITCH_SVG + '</button>';
+        }
         var ops = (isCur
           ? ''
-          : (expired || a.authValid === false ? '' : '<button class="wbs-icon-btn wbs-acc-switch" type="button" title="切换" data-uid="' + escAttr(a.uid) + '" data-name="' + escAttr(a.nickname || '未命名') + '">' + SWITCH_SVG + '</button>') +
+          : actionBtn +
             '<button class="wbs-icon-btn wbs-del" type="button" title="删除" data-uid="' + escAttr(a.uid) + '" data-name="' + escAttr(a.nickname || '未命名') + '">' + TRASH_SVG + '</button>');
         ops = '<div class="wbs-ops"' + (isCur ? ' hidden' : '') + '>' + ops + '</div>';
         // 国际版没有手机号：用 UIN（账号唯一数字标识）替代展示；国内版仍显示手机。
@@ -16048,6 +16055,17 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         list.appendChild(card);
       });
       applyAccountMask();
+      // 过期账号「重新登录」：打开假退出 / 无感登录选择框
+      list.querySelectorAll('.wbs-acc-relogin').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          if (btn.disabled) return;
+          var tip = btn.dataset.phone
+            ? ('请用手机号 ' + btn.dataset.phone + ' 重新登录「' + btn.dataset.name + '」')
+            : ('请重新登录「' + btn.dataset.name + '」');
+          toast(tip, false, root);
+          openLoginChoice();
+        });
+      });
       // 切换按钮：两击确认（第一次点击进入确认态，3s 内再点才真正切换，防止误触）
       list.querySelectorAll('.wbs-acc-switch').forEach(function (btn) {
         var armed = false;
@@ -16058,7 +16076,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
             armed = true;
             btn.classList.add('armed');
             btn.setAttribute('title', '再次点击确认切换');
-            toast('再次点击确认切换为「' + btn.dataset.name + '」', false, root);
+            toast('请在 3 秒内再点一次「切换」确认切到「' + btn.dataset.name + '」', false, root);
             clearTimeout(armedTimer);
             armedTimer = setBuildTimeout(function () {
               armed = false;
@@ -16453,12 +16471,10 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           nameGroup.insertAdjacentHTML('beforeend', modelLimitBadge);
         }
         if (cell) {
-          var hidden = isIdentityExpired(account);
-          // 不再整格隐藏/清空：过期时由 creditBlockHtml 展示「登录身份过期」诊断文案
+          // 过期时更新积分文案，并把「切换」换成「重新登录」
           cell.classList.remove('wbs-credit-hidden');
           cell.innerHTML = creditBlockHtml(account.credits, account.creditSegments, account);
-          var switchBtn = cards[i].querySelector('.wbs-acc-switch');
-          if (switchBtn) switchBtn.style.display = hidden || account.creditExpired || account.authValid === false ? 'none' : '';
+          ensureAccountActionButtons(cards[i], account);
         }
       }
       updateDailyProgressCells();
@@ -16691,11 +16707,61 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       for (var j = 0; j < state.accounts.length; j++) {
         if (state.accounts[j].uid === uid) { account = state.accounts[j]; break; }
       }
-      var hidden = isIdentityExpired(account);
       elCredit.classList.remove('wbs-credit-hidden');
       elCredit.innerHTML = creditBlockHtml(credits, segments || [], account);
-      var cellSwitch = card.querySelector('.wbs-acc-switch');
-      if (cellSwitch) cellSwitch.style.display = hidden || (account && (account.creditExpired || account.authValid === false)) ? 'none' : '';
+      ensureAccountActionButtons(card, account);
+    }
+
+    function ensureAccountActionButtons(card, account) {
+      if (!card || !account) return;
+      var ops = card.querySelector('.wbs-ops');
+      if (!ops || ops.hasAttribute('hidden')) return;
+      var switchBtn = ops.querySelector('.wbs-acc-switch');
+      var reloginBtn = ops.querySelector('.wbs-acc-relogin');
+      var delBtn = ops.querySelector('.wbs-del');
+      if (account.authValid === false) {
+        if (switchBtn) switchBtn.remove();
+        if (reloginBtn) reloginBtn.remove();
+        return;
+      }
+      var expired = isIdentityExpired(account) || !!account.creditExpired;
+      if (expired) {
+        if (switchBtn) switchBtn.remove();
+        if (!reloginBtn) {
+          var btn = document.createElement('button');
+          btn.className = 'wbs-icon-btn wbs-acc-relogin';
+          btn.type = 'button';
+          btn.title = '重新登录';
+          btn.dataset.uid = account.uid || '';
+          btn.dataset.name = account.nickname || '未命名';
+          btn.dataset.phone = account.phone || '';
+          btn.innerHTML = LOGOUT_SVG;
+          btn.addEventListener('click', function () {
+            if (btn.disabled) return;
+            var tip = btn.dataset.phone
+              ? ('请用手机号 ' + btn.dataset.phone + ' 重新登录「' + btn.dataset.name + '」')
+              : ('请重新登录「' + btn.dataset.name + '」');
+            toast(tip, false, root);
+            openLoginChoice();
+          });
+          if (delBtn) ops.insertBefore(btn, delBtn);
+          else ops.appendChild(btn);
+        }
+      } else if (reloginBtn) {
+        reloginBtn.remove();
+        if (!switchBtn) {
+          var sw = document.createElement('button');
+          sw.className = 'wbs-icon-btn wbs-acc-switch';
+          sw.type = 'button';
+          sw.title = '切换';
+          sw.dataset.uid = account.uid || '';
+          sw.dataset.name = account.nickname || '未命名';
+          sw.innerHTML = SWITCH_SVG;
+          // 完整双击确认逻辑依赖 render() 重绑；这里仅保证按钮出现，下次打开面板会完整绑定
+          if (delBtn) ops.insertBefore(sw, delBtn);
+          else ops.appendChild(sw);
+        }
+      }
     }
 
     // ===== 调试：暴露内部状态到 window.__wbsDiag（控制台可调） =====
@@ -17196,6 +17262,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     /* 账号切换按钮（wbs-acc-switch，与开关 .wbs-switch 区分）：与删除按钮同尺寸同风格 */
     '.wbs-acc-switch:hover{background:var(--wb-bg-hover,#e8e9eb);color:var(--wb-color-text-primary,#1f1f1f)}',
     '.wbs-acc-switch.armed{background:var(--wb-button-primary-bg,#141416);color:var(--wb-button-primary-fg,#fff);border-color:var(--wb-button-primary-bg,#141416)}',
+    /* 过期账号重新登录：沿用退出图标，强调可点 */
+    '.wbs-acc-relogin:hover{background:color-mix(in srgb,#1677ff 14%,transparent);color:#1677ff;border-color:transparent}',
     /* 删除按钮：与切换按钮同风格（灰底图标），hover/armed 才显红 */
     '.wbs-del{background:var(--wb-bg-hover,#f7f8fa);color:var(--wb-icon-secondary,#555);border-color:transparent}',
     '.wbs-del:hover{background:#ffecec;color:#f53f3f;border-color:transparent}',

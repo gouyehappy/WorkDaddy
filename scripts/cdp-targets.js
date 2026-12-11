@@ -27,6 +27,11 @@ const APP_CBINTL = /\/CodeBuddy\.app(?:\/|$)/i;
 // 路径形如 ~/.local/share/workbuddy-ai/app/workbuddy/...，必须先于 CN 规则判定。
 const APP_AI_LINUX = /\/workbuddy-ai\//i;
 const APP_CN_LINUX = /\/opt\/WorkBuddy\//i;
+// Windows 自定义/便携安装：file:///D:/software/WorkBuddy/versions/5.13.0/resources/...
+// 或旧布局 .../WorkBuddy/resources/...。必须先于裸标题兜底，否则未带 WBSWITCH_PROFILE
+// 的 daemon 会把同族页面当成“无法归属”而无法重连 CDP。
+const APP_AI_WIN = /\/WorkBuddyAI(?:\/|$)/i;
+const APP_CN_WIN = /\/WorkBuddy\/(?:versions\/|resources\/)/i;
 const DOMAIN_WB_AI = /https?:\/\/(?:[^/]+\.)?workbuddy\.ai(?:\/|$)/i;
 const DOMAIN_WB_CN = /https?:\/\/(?:[^/]+\.)?workbuddy\.cn(?:\/|$)/i;
 const DOMAIN_CB_CN = /https?:\/\/(?:[^/]+\.)?codebuddy\.cn(?:\/|$)/i;
@@ -42,8 +47,10 @@ function classifyTarget(url, title, description) {
   const u = normalizeTargetUrl(url);
   if (APP_AI.test(u)) return 'workbuddy-ai';
   if (APP_AI_LINUX.test(u)) return 'workbuddy-ai';
+  if (APP_AI_WIN.test(u)) return 'workbuddy-ai';
   if (APP_CN.test(u)) return 'workbuddy-cn';
   if (APP_CN_LINUX.test(u)) return 'workbuddy-cn';
+  if (APP_CN_WIN.test(u)) return 'workbuddy-cn';
   if (APP_CBCN.test(u)) return 'codebuddy-cn';
   if (APP_CBINTL.test(u)) return 'codebuddy-intl';
   if (DOMAIN_WB_AI.test(u)) return 'workbuddy-ai';
@@ -70,6 +77,8 @@ function looksLikeWbFamilyTarget(target) {
     /\/CodeBuddy(?: CN)?\.app(?:\/|$)/i.test(u) ||
     APP_CN_LINUX.test(u) ||
     APP_AI_LINUX.test(u) ||
+    APP_CN_WIN.test(u) ||
+    APP_AI_WIN.test(u) ||
     /^vscode-/i.test(url) ||
     /codebuddy/i.test(haystack) ||
     /^WorkBuddy(?:\s|$)/i.test(title)

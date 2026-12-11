@@ -129,10 +129,11 @@ function wdCompatExeCandidates() {
     const configured = wdCompatConfiguredExe();
     // WorkBuddy 5.12+ 改为版本目录布局：根目录 WorkBuddy.exe 只是启动壳，
     // 真正的 Electron 运行时在 versions/<ver>/WorkBuddy-app.exe。取密钥必须用后者。
-    const versioned = [];
-    try {
-      const versionsDir = path.join(base, 'Programs', 'WorkBuddy', 'versions');
-      if (fs.existsSync(versionsDir)) {
+    const collectVersioned = (installRoot) => {
+      const found = [];
+      try {
+        const versionsDir = path.join(installRoot, 'versions');
+        if (!fs.existsSync(versionsDir)) return found;
         const parseVer = (name) => String(name).split('.').map((n) => parseInt(n, 10) || 0);
         const dirs = fs.readdirSync(versionsDir, { withFileTypes: true })
           .filter((d) => d.isDirectory())
@@ -148,11 +149,19 @@ function wdCompatExeCandidates() {
           })
           .reverse();
         for (const ver of dirs) {
-          const exe = path.join(versionsDir, ver, 'WorkBuddy-app.exe');
-          if (fs.existsSync(exe)) versioned.push(exe);
+          for (const name of ['WorkBuddy-app.exe', 'WorkBuddyAI-app.exe']) {
+            const exe = path.join(versionsDir, ver, name);
+            if (fs.existsSync(exe)) found.push(exe);
+          }
         }
-      }
-    } catch (_) { /* 目录不可读时退回旧候选 */ }
+      } catch (_) { /* 目录不可读时退回旧候选 */ }
+      return found;
+    };
+    const versioned = [
+      ...collectVersioned(path.join(base, 'Programs', 'WorkBuddy')),
+      ...collectVersioned(path.join(base, 'Programs', 'WorkBuddyAI')),
+      ...(configured ? collectVersioned(path.dirname(configured)) : []),
+    ];
     return [
       ...versioned,
       ...(configured ? [configured] : []),
@@ -750,7 +759,8 @@ function writeMeta(dataDir, meta) {
   ensureDirs(dataDir);
   const mf = metaFile(dataDir);
   const tmp = `${mf}.tmp.${process.pid}`;
-  fs.writeFileSync(tmp, JSON.stringify(meta, null, 2), { mode: 0o600 });
+  // 会话同步会高频改写 meta；紧凑 JSON 比 pretty-print 更少磁盘与序列化开销。
+  fs.writeFileSync(tmp, JSON.stringify(meta), { mode: 0o600 });
   fs.renameSync(tmp, mf);
   try { fs.chmodSync(mf, 0o600); } catch (_) {}
 }
@@ -1440,6 +1450,117 @@ function backupPath(dataDir, uid) {
   return path.join(accountsDir(dataDir), `${uid}.info`);
 }
 
+/**
+ * WorkBuddy 5.13 在 auth 旁写 observation.json，启动时用它恢复侧栏身份。
+ * 切换后若不清理，会出现「登录文件已是新账号，左下角仍显示旧昵称」。
+ * 5.13 还会在 ~/.workbuddy/auth/ 放一份旁路，必须与 CodeBuddyExtension 同步处理。
+ */
+function clearAuthObservationSidecars(authFile, log = () => {}, nextAccount = null) {
+  if (!authFile) return 0;
+  const base = path.basename(authFile);
+  const dirs = [path.dirname(authFile)];
+  try {
+    if (ACTIVE_PROFILE && ACTIVE_PROFILE.dataRoot) {
+      dirs.push(path.join(ACTIVE_PROFILE.dataRoot, 'auth'));
+    }
+  } catch (_) {}
+  let cleared = 0;
+  const seen = new Set();
+  for (const dir of dirs) {
+    const key = path.resolve(dir).toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch (_) { continue; }
+    for (const name of names) {
+      if (!name.startsWith(base + '.')) continue;
+      const isObservation = /\.observation\.json$/i.test(name);
+      const isLogoutOrigin = /\.logout-origin\.json$/i.test(name);
+      if (!isObservation && !isLogoutOrigin) continue;
+      const full = path.join(dir, name);
+      try {
+        if (isObservation && nextAccount && nextAccount.uid) {
+          const payload = {
+            version: 1,
+            identity: {
+              userId: String(nextAccount.uid),
+              accountType: String(nextAccount.type || 'personal'),
+            },
+            sessionId: 'wd-switch-' + Date.now().toString(36),
+            active: true,
+            updatedAt: Date.now(),
+            facts: [],
+          };
+          fs.writeFileSync(full, JSON.stringify(payload), { mode: 0o600 });
+          try { fs.chmodSync(full, 0o600); } catch (_) {}
+          log('[switch] 已改写 observation 到新账号: ' + full);
+        } else {
+          fs.unlinkSync(full);
+          log('[switch] 已删除旧登录旁路文件: ' + full);
+        }
+        cleared += 1;
+      } catch (error) {
+        log('[switch] 清理旁路文件失败 ' + full + ': ' + (error && error.message || error));
+      }
+    }
+  }
+  return cleared;
+}
+
+/** 5.13 运行时登录态在 ~/.workbuddy/auth；扩展目录是官方兼容位。切换时双写。 */
+function syncProfileAuthMirror(authFile, payload, log = () => {}) {
+  if (!authFile || !ACTIVE_PROFILE || !ACTIVE_PROFILE.dataRoot) return false;
+  const mirror = path.join(ACTIVE_PROFILE.dataRoot, 'auth', path.basename(authFile));
+  if (path.resolve(mirror).toLowerCase() === path.resolve(authFile).toLowerCase()) return false;
+  try {
+    fs.mkdirSync(path.dirname(mirror), { recursive: true, mode: 0o700 });
+    const tmp = mirror + '.wbswitch.tmp';
+    fs.writeFileSync(tmp, payload, { mode: 0o600 });
+    fs.renameSync(tmp, mirror);
+    try { fs.chmodSync(mirror, 0o600); } catch (_) {}
+    log('[switch] 已同步登录文件到 profile auth: ' + mirror);
+    return true;
+  } catch (error) {
+    log('[switch] 同步 profile auth 失败: ' + (error && error.message || error));
+    return false;
+  }
+}
+
+/**
+ * 5.13 侧栏/URL 种子还会读 ~/.workbuddy/storage/skeleton/account-snapshot.json。
+ * 官方切号会改写它；WorkDaddy 不写的话就地刷新会继续显示旧昵称。
+ */
+function writeAccountSnapshot(account, log = () => {}) {
+  if (!ACTIVE_PROFILE || !ACTIVE_PROFILE.dataRoot || !account || !account.uid) return false;
+  const dir = path.join(ACTIVE_PROFILE.dataRoot, 'storage', 'skeleton');
+  const file = path.join(dir, 'account-snapshot.json');
+  const primary = {
+    version: 1,
+    uid: String(account.uid),
+    nickname: wdCompatText(account.nickname) || String(account.uid),
+    type: typeof account.type === 'string' ? account.type : 'personal',
+    editionType: typeof account.editionType === 'string' ? account.editionType : 'free',
+    avatarUrl: typeof account.avatarUrl === 'string' ? account.avatarUrl : '',
+    isPro: !!account.isPro,
+    isAdmin: !!account.isAdmin,
+    oneidAccountId: typeof account.oneidAccountId === 'string' ? account.oneidAccountId : '',
+    showDefaultPermission: account.showDefaultPermission !== false,
+    savedAt: Date.now(),
+  };
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmp = file + '.wbswitch.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ primary }, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmp, file);
+    try { fs.chmodSync(file, 0o600); } catch (_) {}
+    log('[switch] 已更新 account-snapshot: ' + primary.nickname + ' (' + primary.uid + ')');
+    return true;
+  } catch (error) {
+    log('[switch] 更新 account-snapshot 失败: ' + (error && error.message || error));
+    return false;
+  }
+}
+
 /** WorkBuddy ignores auth files while this marker exists; retire it after a switch. */
 function retireLogoutMarker(log = () => {}, file = AUTH_FILE) {
   const marker = file ? `${file}.logged-out` : LOGOUT_MARKER;
@@ -1825,6 +1946,34 @@ function deleteAccount(dataDir, uid, log = () => {}) {
 }
 
 /** 切换登录账号：把备份文件复制回登录信息文件（先校验 uid 匹配） */
+/**
+ * WorkBuddy 5.13 会读 accounts/allAccounts[0] 作为侧栏身份来源之一。
+ * 切换时把目标 uid 挪到列表首位，并标记 lastLogin，避免启动后几秒又跳回旧号。
+ * 只重排对象，不解密字段，密文信封原样保留。
+ */
+function prioritizeAccountInAuthJson(json, uid) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) return json;
+  const want = String(uid);
+  const reorder = (arr) => {
+    if (!Array.isArray(arr)) return arr;
+    const idx = arr.findIndex((item) => item && String(item.uid) === want);
+    if (idx < 0) return arr;
+    const next = arr.slice();
+    if (idx > 0) {
+      const [item] = next.splice(idx, 1);
+      next.unshift(item);
+    }
+    for (const item of next) {
+      if (item && typeof item === 'object') item.lastLogin = String(item.uid) === want;
+    }
+    return next;
+  };
+  if (Array.isArray(json.accounts)) json.accounts = reorder(json.accounts);
+  if (Array.isArray(json.allAccounts)) json.allAccounts = reorder(json.allAccounts);
+  if (json.account && typeof json.account === 'object') json.account.lastLogin = true;
+  return json;
+}
+
 function switchTo(dataDir, uid, log = () => {}) {
   if (!ACTIVE_PROFILE.capabilities.accounts) throw new Error(`${ACTIVE_PROFILE.name} 暂不支持账号切换`);
   migrateLegacyDataDir(dataDir, log);
@@ -1836,16 +1985,19 @@ function switchTo(dataDir, uid, log = () => {}) {
     throw new Error(`未找到账号 ${uid} 的备份文件`);
   }
   const raw = fs.readFileSync(src, 'utf8');
-  const json = wdCompatDecryptAuthJson(JSON.parse(raw)); // [wd-compat] 校验前解密；写回仍用 raw 原字节
+  const rawJson = JSON.parse(raw);
+  const json = wdCompatDecryptAuthJson(JSON.parse(raw)); // [wd-compat] 校验前解密；写回用重排后的密文原件
   const acct = json.account || (Array.isArray(json.accounts) && json.accounts[0]);
   if (!acct || acct.uid !== uid) {
     throw new Error('备份文件校验失败：uid 不匹配，已中止切换');
   }
   const target = resolveAuthTarget(dataDir, uid, json);
   if (!target) throw new Error('未找到该账号已记录的登录文件名，拒绝猜测写入目标');
+  // 重排 accounts/allAccounts，不把解密后的 token 写回磁盘。
+  const payload = JSON.stringify(prioritizeAccountInAuthJson(rawJson, uid));
   const tmp = target + '.wbswitch.tmp';
   try {
-    fs.writeFileSync(tmp, raw, { mode: 0o600 });
+    fs.writeFileSync(tmp, payload, { mode: 0o600 });
     fs.renameSync(tmp, target);
     fs.chmodSync(target, 0o600);
   } catch (e) {
@@ -1866,7 +2018,7 @@ function switchTo(dataDir, uid, log = () => {}) {
     const tmpQ = authBridge.replace(/"/g, '\\"');
     try {
       // 1) 本进程写 bridge（数据目录可写）
-      fs.writeFileSync(bridge, raw, { mode: 0o600 });
+      fs.writeFileSync(bridge, payload, { mode: 0o600 });
       // 2) osascript 委托：bridge -> auth 目录
       const script = `do shell script "cp \\"${bridgeQ}\\" \\"${tmpQ}\\" && mv \\"${tmpQ}\\" \\"${authQ}\\" && chmod 600 \\"${authQ}\\" && rm -f \\"${bridgeQ}\\" && echo OK"`;
       const { execFileSync } = require('child_process');
@@ -1878,6 +2030,13 @@ function switchTo(dataDir, uid, log = () => {}) {
   }
   // Legacy call shape retained for source-compatible launchers: retireLogoutMarker(log);
   retireLogoutMarker(log, target);
+  // WorkBuddy 5.13 实际读取 ~/.workbuddy/auth；只写 CodeBuddyExtension 会导致侧栏仍显示旧号。
+  syncProfileAuthMirror(target, payload, log);
+  clearAuthObservationSidecars(target, log, {
+    uid: acct.uid,
+    type: typeof acct.type === 'string' ? acct.type : 'personal',
+  });
+  writeAccountSnapshot(acct, log);
   updateMeta(dataDir, {
     uid: acct.uid,
     nickname: wdCompatText(acct.nickname),
@@ -1889,7 +2048,18 @@ function switchTo(dataDir, uid, log = () => {}) {
   });
   const switchName = wdCompatText(acct.nickname) || uid;
   log(`[switch] 已切换登录账号为 ${switchName} (${uid})`);
-  return { uid: acct.uid, nickname: wdCompatText(acct.nickname), uin: typeof acct.uin === 'string' || typeof acct.uin === 'number' ? acct.uin : '', authFile: target };
+  return {
+    uid: acct.uid,
+    nickname: wdCompatText(acct.nickname),
+    uin: typeof acct.uin === 'string' || typeof acct.uin === 'number' ? acct.uin : '',
+    type: typeof acct.type === 'string' ? acct.type : 'personal',
+    editionType: typeof acct.editionType === 'string' ? acct.editionType : 'free',
+    avatarUrl: typeof acct.avatarUrl === 'string' ? acct.avatarUrl : '',
+    isPro: !!acct.isPro,
+    isAdmin: !!acct.isAdmin,
+    oneidAccountId: typeof acct.oneidAccountId === 'string' ? acct.oneidAccountId : '',
+    authFile: target,
+  };
 }
 
 module.exports = {
@@ -1944,6 +2114,10 @@ module.exports = {
   backupPath,
   backupAuthFile,
   retireLogoutMarker,
+  clearAuthObservationSidecars,
+  syncProfileAuthMirror,
+  writeAccountSnapshot,
+  prioritizeAccountInAuthJson,
   ensureDirs,
   readAuthFile,
   updateMeta,
