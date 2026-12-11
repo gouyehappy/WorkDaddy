@@ -1,0 +1,95 @@
+#!/bin/sh
+# Pre-push gate: version consistency + syntax + unit tests.
+# Enable: git config core.hooksPath .githooks
+# Bypass (not recommended): git push --no-verify
+set -u
+
+root=$(git rev-parse --show-toplevel) || exit 1
+cd "$root" || exit 1
+
+# Prefer Git-for-Windows tools so bash is not resolved to WSL.
+git_exec=$(git --exec-path 2>/dev/null || true)
+if [ -n "$git_exec" ]; then
+  git_root=$(cd "$git_exec/../../.." 2>/dev/null && pwd || true)
+  if [ -n "$git_root" ] && [ -d "$git_root/usr/bin" ]; then
+    PATH="$git_root/usr/bin:$git_root/mingw64/bin:$PATH"
+    export PATH
+  fi
+fi
+
+echo "[pre-push] Node $(node --version 2>/dev/null || echo 'not found')"
+if command -v python >/dev/null 2>&1 && python -c 'import sys' >/dev/null 2>&1; then
+  echo "[pre-push] Python $(python --version 2>&1 | head -n 1)"
+elif command -v py >/dev/null 2>&1 && py -c 'import sys' >/dev/null 2>&1; then
+  echo "[pre-push] Python $(py --version 2>&1 | head -n 1)"
+else
+  echo '[pre-push] warning: Python not found; local staging checks may be limited (CI still runs).' >&2
+fi
+
+echo '[pre-push] version consistency...'
+if ! node scripts/check-release-config.js; then
+  echo '[pre-push] version check failed; push blocked.' >&2
+  exit 1
+fi
+
+echo '[pre-push] JavaScript syntax...'
+git_dir=$(git rev-parse --git-dir 2>/dev/null || echo "$root/.git")
+js_list="$git_dir/pre-push-js.txt"
+git ls-files '*.js' > "$js_list"
+syntax_failed=0
+while IFS= read -r file; do
+  [ -n "$file" ] || continue
+  if ! node --check "$file" >/dev/null 2>&1; then
+    echo "  syntax error: $file" >&2
+    node --check "$file" >&2 || true
+    syntax_failed=1
+  fi
+done < "$js_list"
+rm -f "$js_list"
+if [ "$syntax_failed" -ne 0 ]; then
+  echo '[pre-push] JavaScript syntax check failed; push blocked.' >&2
+  exit 1
+fi
+
+echo '[pre-push] build matrix...'
+if ! node scripts/check-build-matrix.js; then
+  echo '[pre-push] build matrix check failed; push blocked.' >&2
+  exit 1
+fi
+
+if command -v powershell >/dev/null 2>&1; then
+  echo '[pre-push] PowerShell syntax...'
+  if ! powershell -NoProfile -ExecutionPolicy Bypass -File scripts/check-powershell.ps1; then
+    echo '[pre-push] PowerShell syntax check failed; push blocked.' >&2
+    exit 1
+  fi
+fi
+
+echo '[pre-push] test inventory...'
+if ! node scripts/check-test-inventory.js; then
+  echo '[pre-push] test inventory check failed; push blocked.' >&2
+  exit 1
+fi
+
+set -- scripts/test/*.test.js
+if [ ! -f "$1" ]; then
+  echo '[pre-push] no scripts/test/*.test.js found; push blocked.' >&2
+  exit 1
+fi
+
+log="$root/.git/pre-push-tests.log"
+reporter=''
+if node --help 2>&1 | grep -q -- '--test-reporter'; then
+  reporter='--test-reporter=dot'
+fi
+
+echo "[pre-push] running $# test file(s)..."
+# shellcheck disable=SC2086
+if node --test --test-timeout=120000 $reporter "$@" >"$log" 2>&1; then
+  tail -n 5 "$log"
+  echo '[pre-push] all checks passed.'
+else
+  cat "$log"
+  echo "[pre-push] unit tests failed; push blocked. log: $log" >&2
+  exit 1
+fi

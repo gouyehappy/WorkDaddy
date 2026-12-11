@@ -3,9 +3,24 @@ scripts/runtime/
 
 # 本地构建与发布产物
 .release/
+release/
+
+# 参考 / 临时下载
+_m87_ref/
 
 # 备份 / 日志 / 本地临时文件
 *.bak-*
 *.log
 fw-rules-result.txt
 .claude/
+
+# 测试目录：只允许 *.test.js 与 fixtures/
+scripts/test/*
+!scripts/test/*.test.js
+!scripts/test/fixtures/
+!scripts/test/fixtures/**
+
+# 一次性诊断脚本前缀
+scripts/tmp-*
+scripts/diag-*
+scripts/measure-*

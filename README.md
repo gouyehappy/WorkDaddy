@@ -163,4 +163,15 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-win-release.
 
 ## 版本
 
+- 当前版本：`1.2.22`
+- DAEMON_BUILD_ID = release-1.2.22-20261211-sync-speed
+
 **1.2.22 · 二次开发构建 2026-12-11**（基于社区 1.2.11 存档，适配 WorkBuddy 5.13）
+
+### 本地门禁（可选）
+
+```powershell
+git config core.hooksPath .githooks
+```
+
+推送前会跑：版本一致性、JS/PowerShell 语法、构建矩阵、测试清单与单元测试。紧急绕过：`git push --no-verify`。

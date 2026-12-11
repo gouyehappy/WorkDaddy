@@ -194,4 +194,59 @@ function profileDataDir(profile, configured) {
   return path.join(sharedDataDir(), 'profiles', profile.id);
 }
 
-module.exports = { isCodeBuddyBinary, PROFILES, applyWorkBuddyTarget, getProfile, listProfiles, listInstalledModelSources, profileDataDir, sharedDataDir };
+// 发布产物矩阵（与 scripts/build-win-*.ps1/sh 的 profile→包名映射保持一致）
+const BUILD_PRODUCTS = Object.fromEntries(Object.entries(PROFILES).map(([id, profile]) => [id, {
+  productName: profile.appName,
+  // 包内入口前缀：去空格，如 WorkDaddy AI → WorkDaddyAI（当前 Windows 包仍多用 WorkDaddy* 统一入口）
+  fileBase: String(profile.appName || '').replace(/\s+/g, ''),
+  packageName: profile.packageName,
+  windowsInstallDir: profile.appName,
+}]));
+
+function packageNameFor(profileId) {
+  const id = String(profileId || '').trim();
+  return (BUILD_PRODUCTS[id] && BUILD_PRODUCTS[id].packageName) || '';
+}
+
+function getBuildProduct(id) {
+  const product = BUILD_PRODUCTS[id];
+  if (!product) throw new Error(`未知构建 profile: ${id}`);
+  return product;
+}
+
+// Windows 安装包会复制整个 scripts/；此清单用于 CI/门禁确认关键运行时文件仍在仓库中。
+// 含 daemon.js 传递依赖，避免 check-build-matrix 因清单不全误报。
+const BUILD_RUNTIME_FILES = [
+  'daemon.js', 'inject.js', 'profiles.js', 'lib.js', 'watchdog.js',
+  'renderer-api-bridge.js', 'session-sync.js', 'session-db.js', 'session-dirty.js',
+  'session-fork.js', 'session-transfer.js',
+  'cdp-targets.js', 'workbuddy-target.js', 'windows-process-boundary.js',
+  'win-launcher.js', 'windows-installer-launch.js', 'platform.js', 'ui-port.js',
+  'token-refresh.js', 'token-stats.js', 'primary-account.js',
+  'atomic-file-write.js', 'account-credit-cache.js',
+  'automation.js', 'automation-runtime.js', 'automation-compatibility.js',
+  'automation-discovery.js', 'automation-likes.js', 'automation-model.js',
+  'automation-packages.js', 'automation-transfer.js', 'automation-zip.js',
+  'workbuddy-compat.js', 'checkin-result.js', 'completion-report.js',
+  'codebuddy-files.js', 'codebuddy-native.js', 'codebuddy-session-store.js',
+  'credit-history-sync.js', 'credit-request-usage.js', 'credit-resource-queries.js',
+  'credit-rotation.js', 'credit-segments.js', 'credit-usage-store.js',
+  'growth-active.js', 'growth-daily.js', 'secure-transfer.js', 'sentry-report.js',
+  'theme-text-shadow.js', 'third-party-models.js', 'toast-options.js',
+  'usage-report.js',
+];
+
+module.exports = {
+  isCodeBuddyBinary,
+  PROFILES,
+  applyWorkBuddyTarget,
+  getProfile,
+  listProfiles,
+  listInstalledModelSources,
+  profileDataDir,
+  sharedDataDir,
+  BUILD_PRODUCTS,
+  BUILD_RUNTIME_FILES,
+  packageNameFor,
+  getBuildProduct,
+};
