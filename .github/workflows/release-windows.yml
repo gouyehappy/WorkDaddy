@@ -163,7 +163,7 @@ jobs:
           Add-Type -AssemblyName System.IO.Compression.FileSystem
           $archive = [System.IO.Compression.ZipFile]::OpenRead($zip[0].FullName)
           try {
-            $names = @($archive.Entries | ForEach-Object { $_.FullName -replace '\','/' })
+            $names = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
             $required = @(
               'Start-WorkDaddy.cmd',
               'Stop-WorkDaddy.cmd',
@@ -372,7 +372,7 @@ jobs:
             if (-not $expectedProfile) { throw "Cannot infer product from package name: $($zip.Name)" }
             $archive = [System.IO.Compression.ZipFile]::OpenRead($zip.FullName)
             try {
-              $names = @($archive.Entries | ForEach-Object { $_.FullName -replace '\','/' })
+              $names = @($archive.Entries | ForEach-Object { $_.FullName.Replace('\', '/') })
               $required = @(
                 'Start-WorkDaddy.cmd',
                 'Stop-WorkDaddy.cmd',
