@@ -77,7 +77,7 @@ function Invoke-WindowsZipBuild {
     $goBash = ConvertTo-GitBashPath $GoExecutable
     $goAssignment = " WORKDADDY_GO=`"$goBash`""
   }
-  $command = "cd `"$bashRepo`" && WORKDADDY_BUILD_PROFILE=`"$Profile`" WORKDADDY_BUILD_VERSION=`"$ReleaseVersion`"$pythonAssignment$goAssignment bash scripts/build-win-zip.sh"
+  $command = "cd `"$bashRepo`" && PYTHONUTF8=1 PYTHONIOENCODING=utf-8 WORKDADDY_BUILD_PROFILE=`"$Profile`" WORKDADDY_BUILD_VERSION=`"$ReleaseVersion`"$pythonAssignment$goAssignment bash scripts/build-win-zip.sh"
   Write-Host "`n==> 生成 $Profile staging ZIP"
   & $Bash -lc $command
   if ($LASTEXITCODE -ne 0) {

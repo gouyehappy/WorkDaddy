@@ -21,6 +21,10 @@ if [ -z "$PYTHON_BIN" ]; then
   exit 2
 fi
 
+# GitHub windows-latest defaults to cp1252 for Python stdout; Chinese prints crash branding.
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+
 DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$DIR"
 mkdir -p release/windows
@@ -371,7 +375,7 @@ patch('scripts/verify-win.cmd', [
     (r'Desktop\WorkDaddy.lnk', r'Desktop\WorkDaddy AI.lnk'),
     ('桌面已有 WorkDaddy 图标', '桌面已有 WorkDaddy AI 图标'),
 ])
-print('==>  品牌化替换完成（Start/Stop/install-win/launcher/verify-win + base64 提示）')
+print('==> AI branding replacements done (Start/Stop/install-win/launcher/verify-win + base64 tip)')
 PY
 fi
 # CodeDaddy keeps stable internal launcher filenames; visible labels follow the package.
