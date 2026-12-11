@@ -142,8 +142,17 @@ if [ -f "$OUT" ]; then
   rm -f "$OUT" || true
 fi
 # 3.1) 顶层入口与标记只存在于 ZIP，Inno Setup 只安装 scripts/ 和原生启动器。
-cp scripts/Start-WorkDaddy.cmd "$STAGE/Start-WorkDaddy.cmd"
-cp scripts/Stop-WorkDaddy.cmd "$STAGE/Stop-WorkDaddy.cmd"
+# 社区存档把 Start/Stop 放在仓库根目录；上游脚本目录若仍有副本则优先用 scripts/。
+START_CMD="scripts/Start-WorkDaddy.cmd"
+STOP_CMD="scripts/Stop-WorkDaddy.cmd"
+[ -f "$START_CMD" ] || START_CMD="Start-WorkDaddy.cmd"
+[ -f "$STOP_CMD" ] || STOP_CMD="Stop-WorkDaddy.cmd"
+if [ ! -f "$START_CMD" ] || [ ! -f "$STOP_CMD" ]; then
+  echo "错误：找不到 Start-WorkDaddy.cmd / Stop-WorkDaddy.cmd" >&2
+  exit 2
+fi
+cp "$START_CMD" "$STAGE/Start-WorkDaddy.cmd"
+cp "$STOP_CMD" "$STAGE/Stop-WorkDaddy.cmd"
 printf 'portable\n' > "$STAGE/WorkDaddy.portable"
 # 3.2) scripts\ 本体（含 node_modules/ws、builtin）
 cp -R scripts "$STAGE/scripts"
@@ -251,12 +260,16 @@ build_id = re.search(r"const DAEMON_BUILD_ID = '([^']+)'", s)
 if not build_id:
     raise SystemExit('daemon.js 缺少 DAEMON_BUILD_ID')
 current_build_id = build_id.group(1)
-if current_build_id.startswith('release-'):
-    suffix = current_build_id[len('release-'):]
+# 发行包统一写成 release-；开发期可用 community- / 其它前缀，打包时改写。
+prefix_match = re.match(r'^(release|community)-(.+)$', current_build_id)
+if prefix_match:
+    suffix = prefix_match.group(2)
     suffix = re.sub(r'^\d+\.\d+\.\d+(?=-|$)', build_version, suffix, count=1)
     next_build_id = 'release-' + suffix
+elif re.match(r'^\d+\.\d+\.\d+', current_build_id):
+    next_build_id = 'release-' + re.sub(r'^\d+\.\d+\.\d+(?=-|$)', build_version, current_build_id, count=1)
 else:
-    raise SystemExit('DAEMON_BUILD_ID 格式必须为 release-x.y.z-...')
+    next_build_id = f'release-{build_version}-win64'
 s = re.sub(r"(const DAEMON_BUILD_ID = ')[^']+(';)", r"\g<1>" + next_build_id + r"\g<2>", s, count=1)
 with open(daemon, 'w', encoding='utf-8', newline='') as f:
     f.write(s)

@@ -463,7 +463,7 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 // 1.2.22：会话同步加速——默认并发 8（可用 WBSWITCH_AUTO_COPY_CONCURRENCY）、
 //         projects 列表缓存、meta 紧凑写入、非活跃会话跳过冲突退避。
 const DAEMON_VERSION = '1.2.22';
-const DAEMON_BUILD_ID = 'community-1.2.22-20261211-sync-speed';
+const DAEMON_BUILD_ID = 'release-1.2.22-20261211-sync-speed';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
