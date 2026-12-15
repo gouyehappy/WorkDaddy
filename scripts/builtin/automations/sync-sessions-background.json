@@ -1,0 +1,32 @@
+{
+  "schemaVersion": 1,
+  "id": "sync-sessions-background",
+  "revision": 1,
+  "name": "后台预同步会话",
+  "description": "按自动同步规则，在账号之间预先复制会话，不切换客户端。切号时大多只需跳过已同步项，减少等待。每 15 分钟、客户端加载时检查。",
+  "enabled": true,
+  "trigger": {
+    "type": "clientLoaded",
+    "types": ["clientLoaded"],
+    "oncePerNavigation": true
+  },
+  "schedule": {
+    "type": "interval",
+    "minutes": 15
+  },
+  "variables": {},
+  "steps": [
+    {
+      "op": "logic.catch",
+      "steps": [
+        {
+          "op": "sessions.syncAccounts",
+          "saveAs": "sync"
+        }
+      ],
+      "onError": []
+    }
+  ],
+  "onSuccess": [],
+  "onFailure": []
+}

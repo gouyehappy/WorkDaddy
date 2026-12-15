@@ -1569,13 +1569,21 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '等待发送按钮可点击超时（5 秒），未发送': 'The send button was not ready within 5 seconds. Nothing was sent.',
     '无法关闭面板，请重试': 'Could not close the panel. Please try again.',
     '正在输入或切换账号，请稍后打开面板': 'Typing or switching accounts. Please open the panel in a moment.',
+    "后台预同步会话": "Background session pre-sync",
+    "按自动同步规则，在账号之间预先复制会话，不切换客户端。切号时大多只需跳过已同步项，减少等待。每 15 分钟、客户端加载时检查。": "Pre-copy sessions between accounts using auto-sync rules without switching clients. Account switches then mostly skip already-synced items. Checks every 15 minutes and when the client loads.",
+    "逐账号静默保活今日活跃": "Silently keep accounts active for today",
     "逐账号例行发送固定提示词消息": "Send a fixed prompt with each account",
+    "使用各账号 token 查询成长中心今日活跃；未活跃则静默发起最小云端会话补齐。已活跃跳过。不切换客户端、不打开新建任务。每小时、客户端加载和打开面板时检查。": "Check growth-center today-active with each account token. If inactive, silently start a minimal cloud conversation. Already-active accounts are skipped. Does not switch clients or open New Task. Check hourly, when the client loads, and when the panel opens.",
+    "使用各账号 token 查询成长中心今日活跃；未活跃则静默发起最小云端会话补齐。已活跃跳过。不切换客户端、不打开新建任务。": "Check growth-center today-active with each account token. If inactive, silently start a minimal cloud conversation. Already-active accounts are skipped. Does not switch clients or open New Task.",
     "依次切换所有账号，使用 Deepseek-V4.1-Flash 新建会话发送 1+1=，按会话回执等待回复完成，最后恢复开始时的账号。": "Switch through all accounts, send 1+1= in a new conversation using Deepseek-V4.1-Flash, wait for each reply, then restore the starting account.",
     "依次切换所有账号，新建会话发送 1+1=，按会话回执等待回复完成，最后恢复开始时的账号。": "Switch through all accounts, send 1+1= in a new conversation, wait for each reply to finish, then restore the starting account.",
     "依次切换所有账号，等待当前会话输入框出现后发送 1+1=，等待回复完成，最后恢复开始时的账号。": "Switch through all accounts, wait for the composer, send 1+1=, wait for each reply to finish, then restore the starting account.",
     "页面就绪后自动关闭首页弹窗": "Close home popups when the page is ready",
     "页面就绪后立即检查三类弹窗，每 300 毫秒补查，持续约 30 秒；重新出现的弹窗继续关闭，快速切换账号时重新检测新页面。": "Check for three types of home popups every 300 ms for about 30 seconds. Close any that reappear and restart detection after account switches.",
     "页面就绪后立即检查首页弹窗与运营位，每 300 毫秒补查，持续约 30 秒；重新出现的弹窗继续关闭，快速切换账号时重新检测新页面。": "Check home popups and promotional slots every 300 ms for about 30 seconds. Close any that reappear and restart detection after account switches.",
+    "所有账号今日活跃已处理完毕": "Today-active has been processed for all accounts.",
+    "部分账号今日活跃未完成，请查看运行日志": "Some accounts did not reach today-active. Check the run log.",
+    "该账号今日活跃未达成，请检查登录状态": "Today-active failed for this account. Check its login status.",
     "所有账号已按序处理完毕，已恢复开始时的账号": "All accounts have been processed. The starting account has been restored.",
     "存在账号未完成处理，已尝试恢复开始时的账号": "Some accounts could not be processed. An attempt was made to restore the starting account.",
     "循环账号静默签到": "Check in across accounts without switching",
@@ -1896,7 +1904,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '没有可导出的会话': 'No sessions to export', '未选择会话': 'No session selected', '导入文件中没有会话数据': 'No session data found in the import file',
     'WorkBuddy 通知组件未就绪': 'WorkBuddy notification component is not ready',
     '通知组件未加载': 'Notification component not loaded', '通知组件已关闭': 'Notification component closed',
-    '暂不支持 iframe 内的输入或点击，请使用主页面定位器': 'Input and clicks inside iframes are unsupported; use a main-page locator', 'HTTP 响应超过 1 MiB': 'HTTP response exceeds 1 MiB', '任务不兼容': 'Incompatible task', '任务与当前 WorkDaddy 不兼容，请升级或使用适配版本': 'This task is incompatible with this WorkDaddy. Update or use a compatible version.', '排队中': 'Queued', '页面加载': 'Page load', '账号切换后': 'After account switch', '让 WorkBuddy 帮我创建': 'Create with WorkBuddy', '自动化需求': 'Automation requirements', '描述触发时机和需要执行的操作，WorkBuddy 会生成任务并添加到自动化列表。': 'Describe when to trigger and what to do. WorkBuddy will create the task in your automation list.', '例如：每次打开面板时，显示一条欢迎提示。': 'For example: show a welcome notification whenever the panel opens.', '将在新的 WorkBuddy 会话中创建': 'Creates in a new WorkBuddy conversation', '自动化需求必须是 1–6000 字的文本': 'Automation requirements must contain 1–6000 characters',
+    '暂不支持 iframe 内的输入或点击，请使用主页面定位器': 'Input and clicks inside iframes are unsupported; use a main-page locator', 'HTTP 响应超过 1 MiB': 'HTTP response exceeds 1 MiB',     '任务不兼容': 'Incompatible task', '不兼容：请重启 WorkDaddy': 'Incompatible: restart WorkDaddy', '当前 WorkDaddy 还不支持该任务能力，请先重启/升级后再启用': 'This WorkDaddy build does not support this task yet. Restart or update before enabling it.', '任务与当前 WorkDaddy 不兼容，请升级或使用适配版本': 'This task is incompatible with this WorkDaddy. Update or use a compatible version.', '排队中': 'Queued', '页面加载': 'Page load', '账号切换后': 'After account switch', '让 WorkBuddy 帮我创建': 'Create with WorkBuddy', '自动化需求': 'Automation requirements', '描述触发时机和需要执行的操作，WorkBuddy 会生成任务并添加到自动化列表。': 'Describe when to trigger and what to do. WorkBuddy will create the task in your automation list.', '例如：每次打开面板时，显示一条欢迎提示。': 'For example: show a welcome notification whenever the panel opens.', '将在新的 WorkBuddy 会话中创建': 'Creates in a new WorkBuddy conversation', '自动化需求必须是 1–6000 字的文本': 'Automation requirements must contain 1–6000 characters',
     '一键创建': 'Quick create', '主账号': 'Primary', '设为主账号': 'Set as primary account', '已设为主账号，自动化任务可据此识别主账号': 'Primary account set. Automations can use it to identify your primary account.',
     '原输入框草稿已保存到暂存': 'Your previous draft was saved to Stash.',
     '设置主账号失败': 'Failed to set primary account',
@@ -2061,11 +2069,22 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
   function wbsBuiltinAutomationText(task, field) {
     var defaults = {
+      "sync-sessions-background": {
+        "name": [
+          "后台预同步会话"
+        ],
+        "description": [
+          "按自动同步规则，在账号之间预先复制会话，不切换客户端。切号时大多只需跳过已同步项，减少等待。每 15 分钟、客户端加载时检查。"
+        ]
+      },
       "keep-accounts-active-1-plus-1": {
         "name": [
+          "逐账号静默保活今日活跃",
           "逐账号例行发送固定提示词消息"
         ],
         "description": [
+          "使用各账号 token 查询成长中心今日活跃；未活跃则静默发起最小云端会话补齐。已活跃跳过。不切换客户端、不打开新建任务。每小时、客户端加载和打开面板时检查。",
+          "使用各账号 token 查询成长中心今日活跃；未活跃则静默发起最小云端会话补齐。已活跃跳过。不切换客户端、不打开新建任务。",
           "依次切换所有账号，使用 Deepseek-V4.1-Flash 新建会话发送 1+1=，按会话回执等待回复完成，最后恢复开始时的账号。",
           "依次切换所有账号，新建会话发送 1+1=，按会话回执等待回复完成，最后恢复开始时的账号。",
           "依次切换所有账号，等待当前会话输入框出现后发送 1+1=，等待回复完成，最后恢复开始时的账号。"
@@ -8229,7 +8248,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         return names.map(function (name) { return '<span class="wbs-auto-trigger-chip">' + esc(name) + '</span>'; }).join('');
       }
       function taskStatusLabel(task, run, stopping) {
-        if (task.compatible === false) return '任务不兼容';
+        if (task.compatible === false) return '不兼容：请重启 WorkDaddy';
         if (stopping) return '正在停止…';
         if (run && run.status === 'running') {
           var phases = { queued: '排队中', 'waiting-sync': '等待会话同步', 'switching-account': '切换账号中', 'syncing-sessions': '同步会话中', 'restoring-account': '恢复原账号', stopping: '正在安全停止', 'stopping-sync': '等待同步安全收尾' };
@@ -8284,9 +8303,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
           var action = running ? '<button type="button" class="wbs-auto-icon is-running' + (stopping ? ' is-stopping' : '') + '" data-auto-stop="' + escAttr(run.id) + '" title="' + (stopping ? '正在停止…' : '停止本次执行') + '" aria-label="' + (stopping ? '正在停止…' : '停止本次执行') + '" aria-busy="true"' + (stopping ? ' disabled' : '') + '>' + (stopping ? AUTO_STOPPING_SVG : AUTO_STOP_SVG) + '</button>'
             : task.manualRunnable ? '<button type="button" class="wbs-auto-icon" data-auto-run="' + escAttr(task.id) + '" title="立即运行" aria-label="立即运行">' + MODEL_ENABLE_SVG + '</button>' : '';
           var update = typeof updateForTask === 'function' ? updateForTask(task) : null;
+          var enableTitle = task.compatible === false
+            ? '当前 WorkDaddy 还不支持该任务能力，请先重启/升级后再启用'
+            : (task.manualRunnable ? '手动任务无需自动触发' : '启用自动触发');
           row.innerHTML = '<div class="wbs-auto-row-head">' + check + '<div class="wbs-auto-name"' + (wbsBuiltinAutomationText(task, 'name') ? '' : ' data-wbs-i18n-skip="1"') + ' title="' + escAttr(task.name) + '">' + esc(task.name) + (update ? '<span class="wbs-auto-update-badge">有新版</span>' : '') + '</div>' +
             '<button type="button" class="wbs-auto-review" data-auto-review="' + escAttr(task.id) + '" title="安全评估"' + (automationState.reviewingId ? ' disabled' : '') + '>' + (automationState.reviewingId === task.id ? '评估中…' : '安全评估') + '</button>' +
-            '<label class="wbs-switch wbs-auto-enabled" title="' + (task.manualRunnable ? '手动任务无需自动触发' : '启用自动触发') + '"' + (task.manualRunnable || task.compatible === false ? ' hidden' : '') + '><input type="checkbox" data-auto-enabled="' + escAttr(task.id) + '" aria-label="启用自动触发"' + (task.enabled ? ' checked' : '') + '><span class="wbs-switch-slider"></span></label></div>' +
+            '<label class="wbs-switch wbs-auto-enabled" title="' + escAttr(enableTitle) + '"' + (task.manualRunnable ? ' hidden' : '') + '><input type="checkbox" data-auto-enabled="' + escAttr(task.id) + '" aria-label="启用自动触发"' + (task.enabled ? ' checked' : '') + (task.compatible === false ? ' disabled' : '') + '><span class="wbs-switch-slider"></span></label></div>' +
             (task.description ? '<div class="wbs-auto-description"' + (wbsBuiltinAutomationText(task, 'description') ? '' : ' data-wbs-i18n-skip="1"') + ' title="' + escAttr(task.description) + '">' + esc(task.description) + '</div>' : '') +
             '<div class="wbs-auto-row-foot"><div class="wbs-auto-details"><div class="wbs-auto-triggers" aria-label="触发方式">' + triggerBadgesHtml(task) + '</div><div class="wbs-auto-state-line"><span class="wbs-auto-state ' + stateClass + '">' + esc(taskStatusLabel(task, run, stopping)) + '</span>' +
             (lastRunLabel(run) ? '<span class="wbs-auto-last-run' + (run.status === 'failed' ? ' failed' : '') + '">' + esc(lastRunLabel(run)) + '</span>' : '') + '</div></div><div class="wbs-auto-actions">' + action +
@@ -8774,6 +8796,12 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var enabledId = e.target.getAttribute('data-auto-enabled');
         if (!enabledId) return;
         e.stopPropagation();
+        var enabledTask = automationState.tasks.filter(function (item) { return item.id === enabledId; })[0];
+        if (enabledTask && enabledTask.compatible === false) {
+          e.target.checked = !e.target.checked;
+          toast('任务与当前 WorkDaddy 不兼容，请先重启/升级后再启用', true, root);
+          return;
+        }
         var next = !!e.target.checked;
         e.target.disabled = true;
         api('/api/automations/bulk', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids: [enabledId], action: next ? 'enable' : 'disable' }) })

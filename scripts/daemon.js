@@ -462,8 +462,8 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 //         （带新 accountSnapshot / sessionStorage），失败才回退冷重启。
 // 1.2.22：会话同步加速——默认并发 8（可用 WBSWITCH_AUTO_COPY_CONCURRENCY）、
 //         projects 列表缓存、meta 紧凑写入、非活跃会话跳过冲突退避。
-const DAEMON_VERSION = '1.2.22';
-const DAEMON_BUILD_ID = 'release-1.2.22-20261211-sync-speed';
+const DAEMON_VERSION = '1.2.23';
+const DAEMON_BUILD_ID = 'release-1.2.23-20261215-sync-mirror-fill';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
@@ -4227,6 +4227,25 @@ function startAutomationRun(task, event = null) {
     appendRunLog('account:checkin:' + (result.skipped ? 'skipped' : result.ok ? 'success' : 'failed'));
     if (cdp.connected) cdpSend('Runtime.evaluate', { expression: "window.dispatchEvent(new CustomEvent('workdaddy:accounts-updated'))" }).catch(() => {});
     return result;
+  }, accountEnsureTodayActive: async (account) => {
+    if (!account || !account.uid) throw new Error('没有可用账号');
+    const result = await ensureTodayActiveForUid(account.uid);
+    appendRunLog('account:today-active:' + (result.skipped ? 'skipped' : result.ok ? 'success' : 'failed'));
+    if (cdp.connected) cdpSend('Runtime.evaluate', { expression: "window.dispatchEvent(new CustomEvent('workdaddy:accounts-updated'))" }).catch(() => {});
+    return result;
+  }, sessionsSyncAccounts: async (detail) => {
+    const result = await automationSyncSessions(detail || {}, {
+      isCancelled,
+      onProgress: (progress) => {
+        if (run.phase !== progress.phase || (run.sync && run.sync.jobId) !== (progress.sync && progress.sync.jobId)) {
+          appendRunLog('sessions:sync:' + progress.phase + (progress.sync ? ':' + progress.sync.jobId : ''));
+        }
+        run.phase = progress.phase;
+        run.sync = progress.sync || null;
+      },
+    });
+    appendRunLog('sessions:sync:done:jobs=' + result.jobs + ':copied=' + result.copied + ':failed=' + result.failed);
+    return result;
   }, httpRequest: automationHttpRequest, domAction: (op, locator, detail) => ['dom.click','dom.type','dom.clear','dom.press'].includes(op) ? withInput(() => automationDomAction(op, locator, { ...detail, isCancelled })) : automationDomAction(op, locator, { ...detail, isCancelled }), sessionSendCurrent, sessionWaitReply, getState: runScopedState, setState: setRunState, isCancelled, notifyToast: async (level, message, detail) => { const result = await runNotifier.show(level, message, detail); appendRunLog('notify:toast:' + level); return result; }, notifySession: async () => { throw new Error('主账号会话通知尚未启用，请先验证 WorkBuddy 会话 API'); }, log: appendRunLog };
   // 等「收起面板」完成后才开始执行任务（executeTask 内部第一步就点新建任务/聚焦 composer，
   // 若面板还没收会抢焦点）。结束按 run.wasPanelOpen 恢复展开，若运行前本就收起则保持收起。
@@ -4237,7 +4256,7 @@ function startAutomationRun(task, event = null) {
     .finally(async () => {
       // Include cached/skipped results and refresh once after the whole run so an
       // earlier account snapshot cannot leave the open panel with stale badges.
-      if (task.id === 'daily-account-checkin' && cdp.connected) {
+      if ((task.id === 'daily-account-checkin' || task.id === 'keep-accounts-active-1-plus-1') && cdp.connected) {
         cdpSend('Runtime.evaluate', { expression: "window.dispatchEvent(new CustomEvent('workdaddy:accounts-updated'))" }).catch(() => {});
       }
       try { await runNotifier.cleanup(); } finally { releaseRenderer(); resumeAutomationAfterNavigation(run); }
@@ -4381,6 +4400,7 @@ async function dailyCheckin(accessToken, account = {}) {
 
 /** 对单个账号签到（带每日缓存，幂等：今日已成功过则跳过） */
 const checkinClaims = new Map();
+const todayActiveClaims = new Map();
 function claimDailyForUid(uid) {
   if (!PROFILE.capabilities.accounts || PROFILE.capabilities.checkin === false) throw new Error('当前客户端不支持账号签到');
   if (!/^[A-Za-z0-9_-]{1,128}$/.test(String(uid || ''))) throw new Error('账号 ID 无效');
@@ -4388,6 +4408,60 @@ function claimDailyForUid(uid) {
   const promise = performAccountCheckin(uid).finally(() => checkinClaims.delete(uid));
   checkinClaims.set(uid, promise);
   return promise;
+}
+
+function ensureTodayActiveForUid(uid) {
+  if (!PROFILE.capabilities.accounts) throw new Error('当前客户端不支持账号今日活跃');
+  if (!/^[A-Za-z0-9_-]{1,128}$/.test(String(uid || ''))) throw new Error('账号 ID 无效');
+  if (todayActiveClaims.has(uid)) return todayActiveClaims.get(uid);
+  const promise = performEnsureTodayActive(uid).finally(() => todayActiveClaims.delete(uid));
+  todayActiveClaims.set(uid, promise);
+  return promise;
+}
+
+async function performEnsureTodayActive(uid) {
+  const refreshed = await refreshAccountBackupToken(uid);
+  const accountRoot = refreshed.root;
+  const refreshError = refreshed.error || '';
+  if (!accountRoot) return { uid, ok: false, skipped: false, alreadyActive: false, activated: false, reason: refreshed.error || 'no-backup' };
+  const auth = accountRoot.auth && typeof accountRoot.auth === 'object' ? accountRoot.auth : {};
+  const token = wdCompatAuthToken(auth);
+  if (!token) return { uid, ok: false, skipped: false, alreadyActive: false, activated: false, reason: 'no-accessToken' };
+  const before = await fetchGrowthTodayActive(token, { apiHost: PROFILE.apiHost });
+  if (before.is_active) {
+    return {
+      uid,
+      ok: true,
+      skipped: true,
+      alreadyActive: true,
+      activated: false,
+      is_active: true,
+      date: before.date || null,
+      score: before.score,
+      status_text: before.status_text,
+      ...(refreshError ? { refreshError } : {}),
+    };
+  }
+  const created = await activateGrowthAccount(token, { apiHost: PROFILE.apiHost });
+  let after = before;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    after = await fetchGrowthTodayActive(token, { apiHost: PROFILE.apiHost });
+    if (after.is_active || attempt === 2) break;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  return {
+    uid,
+    ok: after.is_active === true,
+    skipped: false,
+    alreadyActive: false,
+    activated: after.is_active === true,
+    is_active: after.is_active === true,
+    date: after.date || null,
+    score: after.score,
+    status_text: after.status_text,
+    conversationId: created && created.conversationId || null,
+    ...(refreshError ? { refreshError } : {}),
+  };
 }
 
 async function performAccountCheckin(uid) {
@@ -5678,11 +5752,20 @@ async function copySessionRecord(src, targetUid, options = {}) {
     }, mapping && mapping.targetId, {
       conflictRetry: options.conflictRetry !== false,
     });
-    // A divergent source still needs to reach the destination. Publish it as
-    // a new physical session in the same lineage, so later scans find it by
-    // content and do not create another copy on every switch.
-    const branched = selection.comparison.kind === 'conflict';
-    const targetId = branched ? crypto.randomUUID() : selection.targetId;
+    // Full-account mirror mode (allSessions) must keep every account identical.
+    // Prefer overwriting the mapped target with the source payload instead of
+    // minting branchCopy rows that leave histories permanently split.
+    const mirrorAllSessions = !!(typeof getAutoCopyRules === 'function' &&
+      getAutoCopyRules(DATA_DIR, sourceUid).allSessions);
+    const selectionConflict = selection.comparison.kind === 'conflict';
+    // A divergent source still needs to reach the destination. Outside mirror
+    // mode, publish it as a new physical session in the same lineage so later
+    // scans find it by content and do not create another copy on every switch.
+    const branched = selectionConflict && !mirrorAllSessions;
+    const targetId = branched
+      ? crypto.randomUUID()
+      : (selection.targetId || (mapping && mapping.targetId) ||
+        (candidates[0] && candidates[0].id) || crypto.randomUUID());
     if (branched) {
       aliases.push(targetId);
       if (codeBuddyFiles) codeBuddyFiles.register({...sourceRow,id:targetId,user_id:targetUid});
@@ -5712,11 +5795,16 @@ async function copySessionRecord(src, targetUid, options = {}) {
       ? '会话超过 100 MB，同步可能较慢' : '';
     // Selection may have yielded while inspecting other legacy copies.
     // Require the chosen complete snapshot to remain the same before writing.
-    if (!branched && selection.snapshot.records && sessionSync.compareSnapshots(selection.snapshot, right).kind !== 'equal') {
+    // Mirror-mode conflicts intentionally rewrite the mapped target, so the
+    // pre-conflict selection snapshot is not a stability signal.
+    if (!branched && !selectionConflict && selection.snapshot && selection.snapshot.records &&
+        sessionSync.compareSnapshots(selection.snapshot, right).kind !== 'equal') {
       throw new Error('会话记录正在变化，请稍后重试');
     }
     const comparison = sessionSync.compareSnapshots(left, right);
-    if (comparison.kind === 'conflict') throw new Error('会话记录正在变化，请稍后重试');
+    if (comparison.kind === 'conflict' && !mirrorAllSessions) {
+      throw new Error('会话记录正在变化，请稍后重试');
+    }
     let changed = runtimeRepairBytes > 0;
     let totalBytes = left.totalBytes;
     let copiedBytes = runtimeRepairBytes;
@@ -5778,6 +5866,9 @@ async function copySessionRecord(src, targetUid, options = {}) {
         right = await sessionSync.readSnapshotAsync(PROFILE.dataRoot, targetId, aliases, syncCache);
         await update(right, left, existing, sourceRow, true);
       }
+    } else if (comparison.kind === 'conflict' && mirrorAllSessions) {
+      // 全量对齐：源账号覆盖目标账号已映射会话，补齐为同一份内容，不再分叉。
+      await update(left, right, sourceRow, existing);
     }
     const mappingTarget = persistedTargetRow || existing || { ...sourceRow, id: targetId, user_id: targetUid };
     await withAutoCopyMetaWrite(() => {
@@ -5922,13 +6013,25 @@ async function buildAutoCopyPlan(sourceUid, targetUid, requestedSessionIds = [])
   // Once the renderer has established a baseline, only sessions reported by
   // its lifecycle feed enter the copy worker. Before that first baseline the
   // conservative fallback keeps existing installations fully synchronised.
+  // Soft switches and stale dirty markers can leave the feed with zero live
+  // ids while payload bytes have already diverged; those rows still need a
+  // size/snapshot probe instead of being treated as historical no-ops.
   // Do the source-side check before reading the target account: the common
   // no-op switch should be a single sessions query plus metadata lookup.
   // Keep the array realm of the SQLite result. Some embedders execute this
   // planner in a VM context; returning a foreign-realm array breaks callers'
   // strict structural comparisons even when the plan is empty. `filter`
   // preserves the source array's realm in both the daemon and VM harness.
+  if (typeof dirtyIndex.prune === 'function' && selectedRows.length) {
+    const validIds = new Set(selectedRows.map((row) => String(row.id || '')).filter(Boolean));
+    if (dirtyIndex.prune(source, validIds) && sessionDirtyState) {
+      sessionDirtyState.dirty = true;
+      scheduleSessionDirtySave();
+    }
+  }
   const dirtyRows = selectedRows.filter(() => false);
+  const sizeProbeRows = [];
+  const sizeForcedIds = new Set();
   for (const row of selectedRows) {
     const requestedRow = requested.has(String(row.id || ''));
     if (requestedRow) {
@@ -5946,10 +6049,12 @@ async function buildAutoCopyPlan(sourceUid, targetUid, requestedSessionIds = [])
       if (mappingSourceRevisionMatches(mapping, source, row) &&
           mappingTargetRevisionMatches(mapping, targetById.get(String(mapping.targetId)))) {
         clearStableDirtyMarker(row, mapping);
+        sizeProbeRows.push({ row, mapping, lineageId, matchedRevision: true });
         continue;
       }
       if (mappingSourceLifecycleRevisionMatches(mapping, row) && stableTargetExists(mapping)) {
         clearStableDirtyMarker(row, mapping, true);
+        sizeProbeRows.push({ row, mapping, lineageId, matchedRevision: false });
         continue;
       }
       if (!mappingSourceRevisionMatches(mapping, source, row) && stableTargetExists(mapping)) {
@@ -5958,6 +6063,7 @@ async function buildAutoCopyPlan(sourceUid, targetUid, requestedSessionIds = [])
         );
         if (initializedClean(row) || refreshed) {
           clearStableDirtyMarker(row, mapping, refreshed);
+          if (!refreshed) sizeProbeRows.push({ row, mapping, lineageId, matchedRevision: false });
           continue;
         }
       }
@@ -5968,21 +6074,56 @@ async function buildAutoCopyPlan(sourceUid, targetUid, requestedSessionIds = [])
     const mapping = lineageId ? mappings.get(String(lineageId)) : null;
     if (mapping && mapping.fingerprintVersion !== 3) { dirtyRows.push(row); continue; }
     if (dirtyIndex.shouldSync(source, row.id)) {
-      if (clearStableDirtyMarker(row, mapping)) continue;
+      if (clearStableDirtyMarker(row, mapping)) {
+        if (mapping && mapping.targetId) sizeProbeRows.push({ row, mapping, lineageId, matchedRevision: true });
+        continue;
+      }
       if (mappingSourceLifecycleRevisionMatches(mapping, row) && targetById && stableTargetExists(mapping)) {
         clearStableDirtyMarker(row, mapping, true);
+        sizeProbeRows.push({ row, mapping, lineageId, matchedRevision: false });
         continue;
       }
       dirtyRows.push(row);
       continue;
     }
     if (!mapping || mapping.fingerprintVersion !== 3 || !mapping.targetId) { dirtyRows.push(row); continue; }
-    if (mappingSourceRevisionMatches(mapping, source, row)) continue;
-    // Once the renderer has supplied a baseline, a persisted revision drift
-    // without a dirty event is historical lineage churn, not a content edit.
-    // Keep missing target rows on the worker path so first-time recovery still
-    // creates the physical copy.
-    if (!(initializedClean(row) && stableTargetExists(mapping))) dirtyRows.push(row);
+    if (mappingSourceRevisionMatches(mapping, source, row)) {
+      sizeProbeRows.push({ row, mapping, lineageId, matchedRevision: true });
+      continue;
+    }
+    // Revision metadata can point at another lineage member after soft switches.
+    // Probe payload size/snapshot before skipping so diverged copies still sync
+    // when the dirty feed has gone stale (initialized with zero live markers).
+    sizeProbeRows.push({ row, mapping, lineageId, matchedRevision: false });
+  }
+  if (sizeProbeRows.length) {
+    await loadTargetRows();
+    const probeIds = [];
+    for (const item of sizeProbeRows) {
+      probeIds.push(String(item.row.id || ''), String(item.mapping && item.mapping.targetId || ''));
+    }
+    const sizes = typeof sessionSync !== 'undefined' && typeof sessionSync.readSessionSizes === 'function'
+      ? await sessionSync.readSessionSizes(PROFILE.dataRoot, probeIds.filter(Boolean))
+      : new Map();
+    for (const item of sizeProbeRows) {
+      const mapping = item.mapping;
+      if (!mapping || !mapping.targetId || !stableTargetExists(mapping)) {
+        dirtyRows.push(item.row);
+        continue;
+      }
+      const sourceSize = sizes.get(String(item.row.id));
+      const targetSize = sizes.get(String(mapping.targetId));
+      if (typeof sourceSize === 'number' && typeof targetSize === 'number' && sourceSize !== targetSize) {
+        sizeForcedIds.add(String(item.row.id));
+        dirtyRows.push(item.row);
+        continue;
+      }
+      if (item.matchedRevision) continue;
+      const refreshed = await refreshStableMappedPayload(
+        item.row, mapping, targetById.get(String(mapping.targetId)), item.lineageId
+      );
+      if (!refreshed) dirtyRows.push(item.row);
+    }
   }
   if (!dirtyRows.length) return [];
 
@@ -6011,7 +6152,9 @@ async function buildAutoCopyPlan(sourceUid, targetUid, requestedSessionIds = [])
   // Filter the hot path in one batch. The persisted mapping and the target
   // session row already carry the same revisions used by copySessionRecord;
   // unchanged sessions do not need to enter the worker pool at all.
+  // sizeForcedIds keep revision-matched rows whose payloads still diverge.
   return lineageRows.filter((row) => {
+    if (sizeForcedIds.has(String(row.id || ''))) return true;
     const mapping = row.lineageId ? mappings.get(String(row.lineageId)) : null;
     if (!mapping || mapping.fingerprintVersion !== 3 || !mapping.targetId) return true;
     const targetRow = targetById.get(String(mapping.targetId));
@@ -6123,6 +6266,111 @@ function runAutoCopyQueue() {
     });
 }
 
+function findActiveAutoCopyJob(sourceUid, targetUid) {
+  const source = String(sourceUid || '').trim();
+  const target = String(targetUid || '').trim();
+  if (!source || !target) return null;
+  for (const job of autoCopyJobs.values()) {
+    if (job.sourceUid === source && job.targetUid === target && (job.status === 'queued' || job.status === 'running')) return job;
+  }
+  return null;
+}
+
+async function waitAutoCopyJobSoft(job, options = {}) {
+  if (!job || !job.completion) return job;
+  let finished = false;
+  job.completion.then(() => { finished = true; }).catch(() => { finished = true; });
+  while (!finished) {
+    if (options.isCancelled && options.isCancelled()) throw new Error('任务已停止');
+    automationSwitchProgress(options, options.isCancelled && options.isCancelled() ? 'stopping-sync' : 'syncing-sessions', job);
+    await sleep(200);
+  }
+  automationSwitchProgress(options, 'syncing-sessions', job);
+  return job;
+}
+
+/**
+ * Background session sync without switching the logged-in client.
+ * Uses the same auto-copy rules as account switch, but pre-runs source→target
+ * pairs so a later switch mostly hits already-equal sessions.
+ */
+async function automationSyncSessions(detail = {}, options = {}) {
+  if (PROFILE.capabilities.sessions === false) throw new Error('当前客户端不支持会话同步');
+  const accounts = listAccounts(DATA_DIR);
+  if (accounts.length < 2) {
+    return { ok: true, jobs: 0, copied: 0, skipped: 0, failed: 0, conflicts: 0, partial: 0, results: [], reason: 'need-two-accounts' };
+  }
+  const fromSpec = detail.from == null || detail.from === '' || detail.from === 'all' ? 'all' : String(detail.from).trim();
+  const toSpec = detail.to == null || detail.to === '' || detail.to === 'all' ? 'all' : String(detail.to).trim();
+  const current = currentAccount();
+  const resolveAccounts = (spec) => {
+    if (spec === 'all') return accounts.slice();
+    if (spec === 'current') {
+      if (!current || !current.uid) throw new Error('没有当前登录账号');
+      const hit = accounts.filter((account) => account.uid === current.uid);
+      if (!hit.length) throw new Error('当前账号不在备份列表中');
+      return hit;
+    }
+    const hit = accounts.filter((account) => account.uid === spec);
+    if (!hit.length) throw new Error('指定账号不存在: ' + spec);
+    return hit;
+  };
+  const sources = resolveAccounts(fromSpec);
+  const targets = resolveAccounts(toSpec);
+  const results = [];
+  let copied = 0;
+  let skipped = 0;
+  let failed = 0;
+  let conflicts = 0;
+  let partial = 0;
+  for (const source of sources) {
+    const rules = getAutoCopyRules(DATA_DIR, source.uid);
+    if (!shouldStartAutoCopyJob(rules, false)) continue;
+    for (const target of targets) {
+      if (!target || target.uid === source.uid) continue;
+      if (options.isCancelled && options.isCancelled()) throw new Error('任务已停止');
+      let job = findActiveAutoCopyJob(source.uid, target.uid);
+      if (!job) {
+        job = startAutoCopyJob(source.uid, target.uid, [], {
+          sourceName: source.nickname || '',
+          targetName: target.nickname || '',
+        });
+      }
+      await waitAutoCopyJobSoft(job, options);
+      if (job.status === 'done' && !job.failed && !job.partial && !job.conflicts) {
+        accountSyncFailures.delete(job.targetUid);
+      }
+      copied += Number(job.copied) || 0;
+      skipped += Number(job.skipped) || 0;
+      failed += Number(job.failed) || 0;
+      conflicts += Number(job.conflicts) || 0;
+      partial += Number(job.partial) || 0;
+      results.push({
+        sourceUid: source.uid,
+        targetUid: target.uid,
+        jobId: job.id,
+        status: job.status,
+        total: job.total,
+        copied: job.copied,
+        skipped: job.skipped,
+        failed: job.failed,
+        conflicts: job.conflicts,
+        partial: job.partial,
+      });
+    }
+  }
+  return {
+    ok: true,
+    jobs: results.length,
+    copied,
+    skipped,
+    failed,
+    conflicts,
+    partial,
+    results,
+  };
+}
+
 function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
   const id = crypto.randomUUID();
   const accountLabels = labels && typeof labels === 'object' ? labels : {};
@@ -6227,11 +6475,14 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
           const activeSession = job.openSessionId && String(src.id || '') === job.openSessionId;
           let result;
           let copyAttempt = 0;
+          const transientRetryDelays = activeSession
+            ? activeSessionRetryDelays
+            : [200, 500, 1000];
           for (;;) {
             try {
               result = await copySessionRecord(src, targetUid, {
                 sourceUid, lineageId: src.lineageId, auto: true,
-                // 仅当前打开会话保留冲突退避；后台批量同步直接判定分支。
+                // 仅当前打开会话保留冲突退避；后台批量在全量对齐时改为覆盖而非分叉。
                 conflictRetry: !!activeSession,
                 onProgress: (progress) => {
                   const bytes = Math.max(0, Number(progress && progress.bytes) || 0);
@@ -6241,10 +6492,12 @@ function startAutoCopyJob(sourceUid, targetUid, plan, labels) {
               });
               break;
             } catch (error) {
-              if (!activeSession || copyAttempt >= activeSessionRetryDelays.length) throw error;
-              const retryDelay = activeSessionRetryDelays[copyAttempt];
+              const message = String(error && error.message || error || '');
+              const transient = /正在变化|请稍后重试|无法确认会话状态/.test(message);
+              if (!transient || copyAttempt >= transientRetryDelays.length) throw error;
+              const retryDelay = transientRetryDelays[copyAttempt];
               copyAttempt++;
-              log(`[sessions-auto-copy] 当前会话复制失败，${retryDelay}ms 后重试 attempt=${copyAttempt}: ${error.message}`);
+              log(`[sessions-auto-copy] 会话复制失败，${retryDelay}ms 后重试 attempt=${copyAttempt}: ${message}`);
               await new Promise((resolve) => setTimeout(resolve, retryDelay));
               await yieldAutoCopyToRenderer({ force: true });
             }
@@ -12400,7 +12653,12 @@ updateDebug('daemon-start', { authFile: currentAuthFile(), dataDir: DATA_DIR, ap
 if (PROFILE.capabilities.builtinAutomations === false) {
   removeBuiltinTasks(DATA_DIR);
 } else {
-  for (const preset of ['close-buddy-popups.json', ...(PROFILE.capabilities.accounts ? ['keep-accounts-active.json'] : []), ...(PROFILE.id === 'workbuddy-cn' || PROFILE.id === 'codebuddy-cn' ? ['buddy-travel.json', 'daily-account-checkin.json'] : [])]) {
+  for (const preset of [
+    'close-buddy-popups.json',
+    ...(PROFILE.capabilities.accounts ? ['keep-accounts-active.json'] : []),
+    ...(PROFILE.capabilities.accounts && PROFILE.capabilities.sessions !== false ? ['sync-sessions-background.json'] : []),
+    ...(PROFILE.id === 'workbuddy-cn' || PROFILE.id === 'codebuddy-cn' ? ['buddy-travel.json', 'daily-account-checkin.json'] : []),
+  ]) {
     try {
       const result = installBuiltinTask(DATA_DIR, path.join(__dirname, 'builtin/automations', preset), PROFILE);
       if (result && result.status === 'upgraded') log(`[automation] 内置任务已升级: ${preset} (revision ${result.revision})`);
@@ -12425,6 +12683,45 @@ function runAutomationSchedules() {
 runAutomationSchedules();
 const automationScheduleTimer = setInterval(runAutomationSchedules, 1000);
 automationScheduleTimer.unref && automationScheduleTimer.unref();
+
+// Daily refresh-token keepalive for account backups. The hourly tick is cheap:
+// refreshAccountBackupToken only hits the network when lastRefreshTime is stale
+// (>= 1 day) or the access token is near expiry. Encrypted backups stay in the
+// in-memory cache only (never rewritten decrypted).
+let accountTokenKeepaliveRunning = false;
+async function refreshAllAccountBackupTokensDaily() {
+  if (!PROFILE.capabilities.accounts || accountTokenKeepaliveRunning) return;
+  accountTokenKeepaliveRunning = true;
+  let refreshed = 0;
+  let failed = 0;
+  let skipped = 0;
+  try {
+    const accounts = listAccounts(DATA_DIR);
+    for (const account of accounts) {
+      const uid = String(account && account.uid || '').trim();
+      if (!uid) continue;
+      try {
+        const result = await refreshAccountBackupToken(uid, { dailyKeepalive: true });
+        if (result && result.refreshed) refreshed += 1;
+        else if (result && result.error) failed += 1;
+        else skipped += 1;
+      } catch (error) {
+        failed += 1;
+        log(`[token-refresh] daily keepalive ${uid}: ${String(error && error.message || error).slice(0, 160)}`);
+      }
+    }
+    if (refreshed || failed) {
+      log(`[token-refresh] daily keepalive done refreshed=${refreshed} failed=${failed} skipped=${skipped}`);
+    }
+  } finally {
+    accountTokenKeepaliveRunning = false;
+  }
+}
+setTimeout(() => { refreshAllAccountBackupTokensDaily().catch(() => {}); }, 20000);
+const accountTokenKeepaliveTimer = setInterval(() => {
+  refreshAllAccountBackupTokensDaily().catch(() => {});
+}, 60 * 60 * 1000);
+accountTokenKeepaliveTimer.unref && accountTokenKeepaliveTimer.unref();
 // 自动更新：启动时检查一次（延迟 8s 等网络就绪），之后每 6 小时一次
 if (!IS_PORTABLE_WIN) {
   setTimeout(() => { checkUpdate(true).catch(() => {}); }, 8000);

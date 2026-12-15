@@ -121,7 +121,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-win-installe
 或一键打四个 profile（WorkDaddy / WorkDaddy-AI / CodeDaddy）：
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-win-release.ps1 -Version 1.2.22
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-win-release.ps1 -Version 1.2.23
 ```
 
 产物目录：`release\windows\`
@@ -163,10 +163,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\build-win-release.
 
 ## 版本
 
-- 当前版本：`1.2.22`
-- DAEMON_BUILD_ID = release-1.2.22-20261211-sync-speed
+- 当前版本：`1.2.23`
+- DAEMON_BUILD_ID = release-1.2.23-20261215-sync-mirror-fill
 
-**1.2.22 · 二次开发构建 2026-12-11**（基于社区 1.2.11 存档，适配 WorkBuddy 5.13）
+**1.2.23 · 二次开发构建 2026-12-15**（静默今日活跃、后台预同步、全量会话对齐补齐；基于社区 1.2.11 存档）
 
 ### 本地门禁（可选）
 
