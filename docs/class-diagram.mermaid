@@ -1,0 +1,146 @@
+classDiagram
+    class FreezeConfig {
+        +Number schemaVersion
+        +Boolean enabled
+        +String autoEnabledAt
+        +String lockedVersion
+        +String lockedBinary
+        +String rootInstallDir
+        +String workbuddySettingsFile
+        +String workbuddyTargetFile
+        +SettingsBackup workbuddySettingsBackup
+        +TargetBackup workbuddyTargetBackup
+        +String quarantineDir
+        +String lastAppliedAt
+        +String lastVerifiedAt
+        +Breach lastBreach
+        +Event[] events
+    }
+
+    class SettingsBackup {
+        +Boolean|null startupForceAutoUpdate
+        +Boolean|null startupForceAutoUpdateSystemDefault
+        +String backedUpAt
+    }
+
+    class TargetBackup {
+        +Boolean filePresent
+        +Object content
+        +String backedUpAt
+    }
+
+    class Breach {
+        +String code
+        +String message
+        +String at
+        +String detail
+        +String[] actions
+    }
+
+    class FreezeEvent {
+        +String at
+        +String stage
+        +String result
+        +String message
+    }
+
+    class FreezeConfigStore {
+        +String dataDir
+        +String configFile
+        +String logFile
+        +read() FreezeConfig
+        +write(config) void
+        +createDefault() FreezeConfig
+        +readWorkBuddySettings() Object
+        +mergeWorkBuddySettings(keys) Object
+        +restoreWorkBuddySettings(backup) void
+        +appendEvent(stage, result, message) void
+    }
+
+    class FreezeDetector {
+        +detectRunningWorkBuddy(profile) RunningInfo
+        +detectRootPointer(rootInstallDir) PointerInfo
+        +detectStagedUpdates(rootInstallDir, tempDir, lockedVersion) StagedItem[]
+        +parseUpdateLog(logFile, sinceMs) LogHit[]
+        +isSupportedVersion(version) Boolean
+        +compareVersions(a, b) Number
+        +assertSafeQuarantinePath(target, allowedRoots) Boolean
+    }
+
+    class FreezeCore {
+        +FreezeConfigStore store
+        +FreezeDetector detector
+        +Object apiFetch
+        +applyFreeze(options) FreezeStatus
+        +restoreFreeze(options) FreezeStatus
+        +patrol() FreezeStatus
+        +quarantineStaged(confirm) QuarantineResult
+        +getStatus() FreezeStatus
+        +getDiagnostics() Diagnostics
+        +buildPinnedTarget(config) Object
+        +log(stage, message) void
+    }
+
+    class FreezeStatus {
+        +Boolean enabled
+        +String status
+        +String lockedVersion
+        +String lockedBinary
+        +String runningVersion
+        +String runningBinary
+        +String rootPointerVersion
+        +Boolean settingsOk
+        +Object settings
+        +StagedItem[] stagedUpdates
+        +Breach lastBreach
+        +String lastAppliedAt
+        +String lastVerifiedAt
+        +String logFile
+        +String[] recommendedActions
+    }
+
+    class StagedItem {
+        +String path
+        +String type
+        +String version
+        +Number sizeBytes
+        +Boolean safeToQuarantine
+        +String reason
+    }
+
+    class DaemonFreezeRouter {
+        +handleFreezeStatus(req, res) void
+        +handleFreezeToggle(req, res) void
+        +handleFreezeReapply(req, res) void
+        +handleFreezeQuarantine(req, res) void
+        +handleFreezeDiagnostics(req, res) void
+        +gateOwnUpdateCheck() Boolean
+    }
+
+    class LauncherFreezeHook {
+        +applyFreezeBeforeLaunch() Object
+        +logFreezeState(state) void
+    }
+
+    class PanelFreezeCard {
+        +String paneName
+        +renderCard(status) String
+        +bindToggle() void
+        +bindQuarantine() void
+        +bindDiagnostics() void
+        +syncUpdateCard(frozen) void
+    }
+
+    FreezeConfig "1" *-- "1" SettingsBackup
+    FreezeConfig "1" *-- "1" TargetBackup
+    FreezeConfig "1" *-- "0..1" Breach
+    FreezeConfig "1" *-- "0..50" FreezeEvent
+    FreezeCore --> FreezeConfigStore : uses
+    FreezeCore --> FreezeDetector : uses
+    FreezeCore --> FreezeConfig : manages
+    FreezeCore --> FreezeStatus : produces
+    FreezeStatus "1" *-- "0..1" Breach
+    FreezeStatus "1" *-- "0..20" StagedItem
+    DaemonFreezeRouter --> FreezeCore : delegates
+    LauncherFreezeHook --> FreezeCore : delegates
+    PanelFreezeCard --> DaemonFreezeRouter : HTTP /api/freeze-*

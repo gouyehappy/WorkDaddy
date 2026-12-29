@@ -24,3 +24,8 @@ scripts/test/*
 scripts/tmp-*
 scripts/diag-*
 scripts/measure-*
+
+# 官方 asar 反编译临时分析件（仅本地排查用，不入库）
+.workbuddy/sop/update-toast-*
+.workbuddy/sop/wb-settings-store.js
+.workbuddy/sop/wb-update-service.win32.js

@@ -324,6 +324,36 @@ function buildOfficialTargetFromBinary(options = {}) {
   }, { platform });
 }
 
+/**
+ * 版本保护专用：构造指向版本化目录 WorkBuddy-app.exe 的官方锁定目标。
+ * 独立于 buildOfficialTargetFromBinary / configureFromInstaller，不放宽安装器的通用校验。
+ */
+function buildPinnedOfficialTarget(options = {}) {
+  const platform = options.platform || process.platform;
+  const pathApi = platformPath(platform);
+  const binary = clean(options.binary);
+  const version = clean(options.version);
+  const profileId = clean(options.profileId) || 'workbuddy-cn';
+  if (!binary || !isAbsolute(binary, platform)) throw new Error('锁定目标路径必须是绝对路径');
+  if (pathApi.basename(binary).toLowerCase() !== 'workbuddy-app.exe') {
+    throw new Error('版本保护锁定目标必须是版本目录下的 WorkBuddy-app.exe');
+  }
+  if (version && !/^\d+(?:\.\d+){1,3}$/.test(version)) throw new Error('WorkBuddy 版本必须是数字版本号');
+  const port = Number(options.cdpPort) || (profileId === 'workbuddy-ai' ? 9223 : 9222);
+  return validateTarget({
+    schemaVersion: 1,
+    clientType: 'official',
+    profileId,
+    binary,
+    version,
+    lockVersion: false,
+    processNames: [pathApi.basename(binary)],
+    targetHints: [],
+    cdp: { mode: 'argument', port },
+    capabilities: {},
+  }, { platform });
+}
+
 function readWorkBuddyTarget({ dataDir, profileId, env = process.env, platform = process.platform } = {}) {
   const envBinary = clean(env.WBSWITCH_WORKBUDDY_BIN);
   const envVersion = clean(env.WBSWITCH_WORKBUDDY_VERSION);
@@ -467,6 +497,7 @@ module.exports = {
   TARGET_FILE,
   apiHostFromAuth,
   buildOfficialTargetFromBinary,
+  buildPinnedOfficialTarget,
   buildTargetFromBinary,
   configureFromInstaller,
   inferredProcessNames,

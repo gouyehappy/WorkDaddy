@@ -2660,6 +2660,13 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   function build() {
     var lifecycle = createBuildLifecycle();
     var registerDisposer = lifecycle.registerDisposer;
+    // 官方更新弹窗与侧边栏更新卡片封禁守卫：fail-closed，注入即开启；仅当 /api/freeze-status 明确
+    // enabled === false 时由 renderFreezeStatus() 解除。早于任何面板与状态请求安装，
+    // 避免状态返回前出现 ready toast 窗口期。
+    var updateToastGuard = createUpdateToastGuard({ document: document });
+    registerDisposer(function () {
+      if (updateToastGuard) { updateToastGuard.destroy(); updateToastGuard = null; }
+    });
     var nativePanelMount = null;
     function mountPersistentOverlay(node) {
       node.setAttribute('data-wbs-panel-overlay', '');
@@ -10608,6 +10615,25 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       if (!aboutPane) return;
       aboutPane.dataset.built = '1';
       aboutPane.innerHTML =
+        '<div class="wbs-pcard wbs-settings-card" id="wbs-freeze-card" style="display:none">' +
+          '<div class="wbs-settings-row">' +
+            '<div class="wbs-freeze-head">' +
+              '<span class="wbs-pcard-title">版本保护</span>' +
+              '<span class="wbs-freeze-badge" id="wbs-freeze-badge" data-freeze-status="disabled">未开启</span>' +
+            '</div>' +
+            '<label class="wbs-switch" title="关闭官方启动强制更新并锁定当前可用版本">' +
+              '<input type="checkbox" id="wbs-freeze-switch" aria-label="版本保护">' +
+              '<span class="wbs-switch-slider"></span>' +
+            '</label>' +
+          '</div>' +
+          '<div class="wbs-freeze-info" id="wbs-freeze-info" role="status" aria-live="polite"></div>' +
+          '<div class="wbs-freeze-warning" id="wbs-freeze-warning" role="alert" hidden></div>' +
+          '<div class="wbs-freeze-actions" id="wbs-freeze-actions" hidden>' +
+            '<button type="button" class="wbs-modal-btn" id="wbs-freeze-reapply">重新应用冻结</button>' +
+            '<button type="button" class="wbs-modal-btn" id="wbs-freeze-quarantine">清理暂存更新</button>' +
+            '<button type="button" class="wbs-modal-btn" id="wbs-freeze-diagnostics">查看诊断</button>' +
+          '</div>' +
+        '</div>' +
         '<div class="wbs-pcard wbs-about-update" id="wbs-update-card" style="display:none">' +
           '<div class="wbs-update-head">' +
             '<span class="wbs-update-dot" aria-hidden="true"></span>' +
@@ -10707,8 +10733,211 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       }
       wireTelemetrySettings();
       acRenderMonitorLogModal();
-      // 自动更新：检查 + 红点 + 更新卡片
+      // 版本保护：关于页顶部卡片（L1/L2 状态 + 异常动作）
+      bindFreezeCard();
+      loadFreezeStatus();
+      // 自动更新：检查 + 红点 + 更新卡片（冻结时尊重 frozen 标记）
       checkForUpdate();
+    }
+
+    var WBS_FREEZE_ACTIVE = false;
+
+    function syncFreezeUpdateCard(frozen) {
+      var tab = root.querySelector('.wbs-tab[data-tab="about"]');
+      var card = aboutPane && aboutPane.querySelector('#wbs-update-card');
+      if (frozen) {
+        if (tab) tab.classList.remove('wbs-tab-dot');
+        if (card) card.style.display = 'none';
+      }
+    }
+
+    function renderFreezeStatus(d) {
+      var supported = !!(d && d.code !== 'FREEZE_NOT_SUPPORTED');
+      var enabled = supported && !!d.enabled;
+      // 与 /api/freeze-status 的 enabled 严格联动：仅明确 false 才解除弹窗封禁
+      WBS_FREEZE_ACTIVE = enabled;
+      if (updateToastGuard) updateToastGuard.setActive(enabled);
+      var card = aboutPane && aboutPane.querySelector('#wbs-freeze-card');
+      if (!card) return;
+      if (!supported) {
+        card.style.display = 'none';
+        return;
+      }
+      card.style.display = '';
+      var status = d.status || (enabled ? 'active' : 'disabled');
+      var badge = card.querySelector('#wbs-freeze-badge');
+      var badgeText = status === 'active' ? '已冻结' : (status === 'disabled' ? '未开启' : '保护异常');
+      if (badge) {
+        badge.textContent = badgeText;
+        badge.setAttribute('data-freeze-status', status);
+      }
+      var toggle = card.querySelector('#wbs-freeze-switch');
+      if (toggle) toggle.checked = enabled;
+      var info = card.querySelector('#wbs-freeze-info');
+      if (info) {
+        var parts = [];
+        if (d.lockedVersion) parts.push('锁定版本 v' + d.lockedVersion);
+        if (d.runningVersion) parts.push('当前运行 v' + d.runningVersion);
+        if (d.rootPointerVersion) parts.push('根指针 v' + d.rootPointerVersion);
+        parts.push(enabled ? '已暂停官方启动强制更新与更新推送 · 已封禁官方更新弹窗/侧边栏更新卡片' : '未锁定版本，官方更新推送按默认策略运行');
+        info.textContent = parts.join(' · ');
+      }
+      var warning = card.querySelector('#wbs-freeze-warning');
+      var breach = d.lastBreach;
+      var warnText = '';
+      if (breach && enabled) {
+        warnText = '保护异常（' + breach.code + '）：' + breach.message +
+          (breach.detail ? '；' + breach.detail : '') +
+          (breach.actions && breach.actions.length ? '。建议：' + breach.actions.join(' / ') : '');
+      } else if (d.stagedUpdates && d.stagedUpdates.length) {
+        warnText = '检测到 ' + d.stagedUpdates.length + ' 项暂存更新，可手动移入隔离目录（不会自动删除）。';
+      }
+      if (warning) {
+        warning.textContent = warnText;
+        warning.hidden = !warnText;
+      }
+      var actions = card.querySelector('#wbs-freeze-actions');
+      var showActions = enabled && (status === 'degraded' || status === 'breached' ||
+        (d.stagedUpdates && d.stagedUpdates.length > 0));
+      if (actions) actions.hidden = !showActions;
+      syncFreezeUpdateCard(enabled);
+    }
+
+    function loadFreezeStatus() {
+      return api('/api/freeze-status').then(function (res) {
+        renderFreezeStatus(res && res.data ? res.data : (res && res.enabled ? res : null));
+      }).catch(function (err) {
+        if (err && err.payload && err.payload.code === 'FREEZE_NOT_SUPPORTED') renderFreezeStatus(null);
+      });
+    }
+
+    function wbsFreezeConfirm(title, body, okText, onOk) {
+      var mask = document.createElement('div');
+      mask.className = 'wbs-modal-mask';
+      mask.innerHTML = '<div class="wbs-modal" role="dialog" aria-modal="true">' +
+        '<div class="wbs-modal-title"></div><div class="wbs-modal-body"></div>' +
+        '<div class="wbs-modal-actions"><button type="button" class="wbs-modal-btn" data-freeze-cancel>取消</button>' +
+        '<button type="button" class="wbs-modal-btn wbs-modal-ok" data-freeze-ok></button></div></div>';
+      mask.querySelector('.wbs-modal-title').textContent = title;
+      mask.querySelector('.wbs-modal-body').textContent = body;
+      mask.querySelector('[data-freeze-ok]').textContent = okText || '确定';
+      var close = function () { if (mask.parentNode) mask.parentNode.removeChild(mask); };
+      mask.querySelector('[data-freeze-cancel]').addEventListener('click', close);
+      mask.querySelector('[data-freeze-ok]').addEventListener('click', function () {
+        close();
+        if (onOk) onOk();
+      });
+      (root || document.body).appendChild(mask);
+    }
+
+    function bindFreezeCard() {
+      var card = aboutPane && aboutPane.querySelector('#wbs-freeze-card');
+      if (!card || card.dataset.freezebound === '1') return;
+      card.dataset.freezebound = '1';
+      var toggle = card.querySelector('#wbs-freeze-switch');
+      var riskText = '关闭版本保护会恢复官方自动更新并解除 5.13.2 二进制锁定。' +
+        '升级至 5.14.1 会因 --remote-debugging-port 被剥离导致错误码 3（CDP 不可用、WorkDaddy 面板异常）。' +
+        '是否确认关闭？';
+      toggle.addEventListener('change', function () {
+        var next = toggle.checked;
+        if (!next) {
+          toggle.checked = true;
+          wbsFreezeConfirm('关闭版本保护', riskText, '确认关闭', function () {
+            toggle.disabled = true;
+            api('/api/freeze-toggle', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ enabled: false, confirmRisk: true }),
+            }).then(function (res) {
+              renderFreezeStatus(res && res.data ? res.data : null);
+              toast('版本保护已关闭，原配置已还原', false, root);
+            }).catch(function (err) {
+              toast('关闭版本保护失败: ' + (err.message || err), true, root);
+            }).finally(function () { toggle.disabled = false; });
+          });
+          return;
+        }
+        toggle.disabled = true;
+        api('/api/freeze-toggle', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ enabled: true }),
+        }).then(function (res) {
+          renderFreezeStatus(res && res.data ? res.data : null);
+          toast('版本保护已开启', false, root);
+        }).catch(function (err) {
+          if (err && err.payload && err.payload.code === 'FREEZE_CONFIRM_REQUIRED') {
+            wbsFreezeConfirm('确认锁定当前版本',
+              '当前版本不属于 5.13.x，锁定后可能出现 CDP 不可用（错误码 3）。请确认已指定可运行的锁定版本。',
+              '确认开启', function () {
+                api('/api/freeze-toggle', {
+                  method: 'POST',
+                  headers: { 'content-type': 'application/json' },
+                  body: JSON.stringify({ enabled: true, confirmRisk: true }),
+                }).then(function (res2) {
+                  renderFreezeStatus(res2 && res2.data ? res2.data : null);
+                }).catch(function (e2) {
+                  toast('开启版本保护失败: ' + (e2.message || e2), true, root);
+                });
+              });
+          } else {
+            toast('开启版本保护失败: ' + (err.message || err), true, root);
+          }
+        }).finally(function () { toggle.disabled = false; });
+      });
+      var reapply = card.querySelector('#wbs-freeze-reapply');
+      if (reapply) reapply.addEventListener('click', function () {
+        api('/api/freeze-reapply', { method: 'POST' }).then(function (res) {
+          renderFreezeStatus(res && res.data ? res.data : null);
+          toast('已重新应用冻结', false, root);
+        }).catch(function (err) {
+          toast('重新应用冻结失败: ' + (err.message || err), true, root);
+        });
+      });
+      var quarantine = card.querySelector('#wbs-freeze-quarantine');
+      if (quarantine) quarantine.addEventListener('click', function () {
+        wbsFreezeConfirm('清理暂存更新',
+          '将把白名单内的暂存更新 zip 与非锁定版本目录移入 %APPDATA%\\WorkDaddy\\freeze-quarantine\\<时间戳>\\，' +
+          '仅移动不删除，可手工回退。是否继续？', '确认隔离', function () {
+          api('/api/freeze-quarantine', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ confirm: true }),
+          }).then(function (res) {
+            var data = res && res.data || {};
+            var failedItems = data.failed || [];
+            var firstFailure = failedItems.length ? failedItems[0] : null;
+            toast('已隔离 ' + ((data.moved || []).length) + ' 项暂存更新' +
+              (failedItems.length
+                ? '，失败 ' + failedItems.length + ' 项：' + (firstFailure.path || '未知路径') +
+                  '（' + (firstFailure.reason || firstFailure.error || '未知原因') + '）'
+                : ''), failedItems.length > 0, root);
+            return loadFreezeStatus();
+          }).catch(function (err) {
+            var payload = err && err.payload || {};
+            var failedList = Array.isArray(payload.failed) ? payload.failed : [];
+            var firstFailed = failedList.length ? failedList[0] : null;
+            toast('清理暂存更新失败: ' + (err.message || err) +
+              (firstFailed
+                ? '；失败项：' + (firstFailed.path || '未知路径') +
+                  '（' + (firstFailed.reason || firstFailed.error || '未知原因') + '）'
+                : ''), true, root);
+          });
+        });
+      });
+      var diagnostics = card.querySelector('#wbs-freeze-diagnostics');
+      if (diagnostics) diagnostics.addEventListener('click', function () {
+        api('/api/freeze-diagnostics').then(function (res) {
+          var data = res && res.data || {};
+          var lines = (data.logTail || []).slice(-12);
+          wbsFreezeConfirm('版本保护诊断',
+            '日志：' + (data.logFile || '') + '\n' + (lines.join('\n') || '暂无日志') +
+            '\n官方更新日志命中：' + ((data.updateLogHits || []).length) + ' 条',
+            '关闭', null);
+        }).catch(function (err) {
+          toast('读取诊断失败: ' + (err.message || err), true, root);
+        });
+      });
     }
 
     function wireTelemetrySettings() {
@@ -10759,7 +10988,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         var card = aboutPane.querySelector('#wbs-update-card');
         if (tab) tab.classList.remove('wbs-tab-dot');
         if (card) card.style.display = 'none';
-        if (!d || !d.hasUpdate) return; // 无更新或检查失败：清除旧提示后不打扰
+        if (!d || !d.hasUpdate || d.frozen || WBS_FREEZE_ACTIVE) return; // 冻结或无更新：不弹更新卡片/红点
         if (tab) tab.classList.add('wbs-tab-dot');
         if (!card) return;
         card.style.display = '';
@@ -16944,6 +17173,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       var tags = document.querySelectorAll('.wbs-queue-tag');
       Array.prototype.forEach.call(tags, function (tag) { tag.remove(); });
       document.querySelectorAll('.wbs-fork-button').forEach(function (button) { button.remove(); });
+      // 官方更新弹窗封禁守卫：清理 style、捕获监听器与 MutationObserver，确保卸载无残留
+      if (updateToastGuard) { updateToastGuard.destroy(); updateToastGuard = null; }
       if (css) css.remove();
       if (window.__wbsDiag === buildDiag) {
         try { delete window.__wbsDiag; } catch (e) { window.__wbsDiag = null; }
@@ -17439,6 +17670,15 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     '.wbs-pane{display:none;padding:2px 2px 6px}',
     '.wbs-pane.active{display:flex;flex-direction:column;height:100%;min-height:0}',
     '.wbs-settings-card{padding:12px 14px}',
+    '.wbs-freeze-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}',
+    '.wbs-freeze-head .wbs-pcard-title{margin-bottom:0}',
+    '.wbs-freeze-badge{font-size:11px;padding:2px 8px;border-radius:999px;background:var(--wb-bg-tertiary,#e5e5e5);color:var(--wb-icon-secondary,#666)}',
+    '.wbs-freeze-badge[data-freeze-status="active"]{background:color-mix(in srgb,#22a06b 18%,transparent);color:#16804f}',
+    '.wbs-freeze-badge[data-freeze-status="degraded"],.wbs-freeze-badge[data-freeze-status="breached"]{background:color-mix(in srgb,#e5484d 18%,transparent);color:#c83237}',
+    '.wbs-freeze-info{font-size:11px;line-height:1.6;color:var(--wb-icon-tertiary,#999);overflow-wrap:anywhere;margin-top:8px}',
+    '.wbs-freeze-warning{margin-top:8px;padding:8px 10px;border-radius:8px;font-size:11px;line-height:1.6;color:#b42318;background:color-mix(in srgb,#e5484d 12%,transparent);white-space:pre-wrap;overflow-wrap:anywhere}',
+    '.wbs-freeze-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}',
+    '.wbs-freeze-actions[hidden],.wbs-freeze-warning[hidden]{display:none}',
     '.wbs-settings-row{display:flex;align-items:center;gap:12px;justify-content:space-between}',
     '.wbs-settings-copy{display:flex;flex-direction:column;gap:4px;min-width:0}',
     '.wbs-settings-copy strong{font-size:12px;color:var(--wb-color-text-primary,#1f1f1f);font-weight:650}',

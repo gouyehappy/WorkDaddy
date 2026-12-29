@@ -1,0 +1,88 @@
+sequenceDiagram
+    autonumber
+    actor User as 用户
+    participant Launcher as win-launcher.js
+    participant Core as version-freeze-core.js
+    participant Store as version-freeze-config.js
+    participant Det as version-freeze-detector.js
+    participant Target as workbuddy-target.json
+    participant Settings as ~/.workbuddy/settings.json
+    participant Native as windows-native/main.go
+    participant WB as WorkBuddy 5.13.2
+    participant Daemon as daemon.js
+    participant UI as inject.js (about pane)
+
+    Note over Launcher,Settings: 阶段一：WorkDaddy 启动 → 前置冻结生效（早于 ensureDaemon / findWorkBuddyNative）
+    User->>Launcher: 启动 WorkDaddy
+    Launcher->>Core: applyFreezeBeforeLaunch()
+    Core->>Store: read() FreezeConfig
+    alt 首次启用且检测到 5.13.x
+        Core->>Det: detectRunningWorkBuddy() / detectRootPointer()
+        Det-->>Core: running=5.13.2, rootPointer=5.14.1(pending)
+        Core->>Det: assertSafeQuarantinePath + 校验 versions/5.13.2/WorkBuddy-app.exe
+        Det-->>Core: supported=true
+        Core->>Store: createDefault(enabled=true, lockedVersion=5.13.2)
+        Core->>Store: backupWorkBuddySettings() + backupWorkBuddyTarget()
+        Store-->>Core: 原值(null/null)与原 target 快照
+    end
+    Core->>Store: mergeWorkBuddySettings(false, false) 原子写 + 回读
+    Store->>Settings: rename(.wbs-tmp-*, settings.json)
+    Core->>Det: buildPinnedOfficialTarget(5.13.2, cdpPort)
+    Core->>Target: 原子写锁定二进制 WorkBuddy-app.exe
+    Core->>Store: appendEvent("apply","ok") + log("版本保护已生效")
+    Core-->>Launcher: {enabled:true, lockedBinary, settingsOk:true}
+
+    Note over Launcher,WB: 阶段二：启动/连接 WorkBuddy（绕过根 stub）
+    Launcher->>Native: --list-workbuddy / --terminate-workbuddy (configuredTarget)
+    Native-->>Launcher: WorkBuddy-app.exe 进程列表 / 精确退出
+    Launcher->>WB: launchWorkBuddy(pinned) --remote-debugging-port=9222
+    Launcher->>Daemon: ensureDaemonNative(nodeBin)
+    Daemon->>Core: patrol() 启动即巡检
+    Core->>Det: detectRunningWorkBuddy + detectRootPointer + detectStagedUpdates + parseUpdateLog
+    Det-->>Core: 版本/指针/暂存/日志命中
+    Core-->>Daemon: FreezeStatus(status=active|degraded|breached)
+    Launcher->>Daemon: injectNowOrPending() → CDP 注入
+    WB-->>UI: 面板渲染 about pane
+
+    Note over Daemon,UI: 阶段三：运行时巡检（60s，≤5min 要求）
+    loop 每 60 秒
+        Daemon->>Core: patrol()
+        Core->>Store: 读 settings.json 校验两个键
+        alt 键被覆盖
+            Core->>Store: 重放原子写 + 回读校验
+        end
+        Core->>Det: 检查运行版本/根指针/待激活 zip/更新日志 HIT
+        alt 发现漂移或暂存更新
+            Core->>Store: lastBreach + appendEvent + log
+            Core-->>Daemon: status=breached/degraded + 中文原因与动作
+            Daemon-->>UI: GET /api/freeze-status 返回告警
+        else 一切一致
+            Core->>Store: lastVerifiedAt=now
+        end
+    end
+    Daemon->>Daemon: checkUpdate() 冻结时早退，updateTimer 不推送
+
+    Note over User,Settings: 阶段四：面板开关切换（开启 / 关闭恢复）
+    UI->>Daemon: GET /api/freeze-status
+    UI->>UI: 渲染「版本保护」卡片（徽章/版本/提示条）
+    User->>UI: 点击关闭开关
+    UI->>UI: 弹出二次确认（错误码 3 风险提示）
+    User->>UI: 确认关闭
+    UI->>Daemon: POST /api/freeze-toggle {enabled:false, confirmRisk:true}
+    Daemon->>Core: restoreFreeze()
+    Core->>Store: 还原 settings.json 原值(null 则 delete) + 回读
+    Core->>Target: 还原 workbuddy-target.json 原文件
+    Core->>Store: enabled=false, lastBreach=null, appendEvent("restore","ok")
+    Core-->>Daemon: FreezeStatus(status=disabled)
+    Daemon-->>UI: {ok:true, code:"OK", data, message}
+    UI->>UI: 徽章变灰、解除更新卡片屏蔽
+    Note over User,Daemon: 若还原后 5s 内 settings.json 被再次覆盖 → FREEZE_RESTORE_CONFLICT 明确报错
+
+    Note over User,Core: 阶段五：手动清理暂存更新（仅移动，不删除）
+    User->>UI: 点击「清理暂存更新」
+    UI->>Daemon: POST /api/freeze-quarantine {confirm:true}
+    Daemon->>Core: quarantineStaged(true)
+    Core->>Det: 白名单校验 zip / versions/<新版本>（排除锁定版本与运行中目录）
+    Core->>Core: move 至 %APPDATA%/WorkDaddy/freeze-quarantine/<ts>/ + 写审计日志
+    Core-->>Daemon: {moved, failed, quarantineDir}
+    Daemon-->>UI: 展示结果并刷新状态

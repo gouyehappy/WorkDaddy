@@ -52,6 +52,7 @@ const { getProfile, profileDataDir, isCodeBuddyBinary } = require('./profiles.js
 const { isTargetForProfile } = require('./cdp-targets.js');
 const { replaceFileWithRetry } = require('./atomic-file-write.js');
 const { parseUiPortState, profileUiPortCandidates } = require('./ui-port.js');
+const { applyFreezeBeforeLaunch, logFreezeState } = require('./version-freeze-core.js');
 
 const SCRIPTS_DIR = __dirname;
 const WORKDADDY_APP_DIR = path.resolve(SCRIPTS_DIR, '..');
@@ -1671,6 +1672,9 @@ function nativeLaunchFailed(state) {
 async function nativeStartupMain() {
   try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
   log('原生启动入口: scripts=' + SCRIPTS_DIR + ' data=' + DATA_DIR + ' pid=' + process.pid);
+  // 版本保护必须在 ensureDaemonNative / findWorkBuddyNative / CDP 探测之前生效：
+  // 前置写 L1 两个官方开关键并把 workbuddy-target.json 锁到版本化 WorkBuddy-app.exe。
+  logFreezeState(await applyFreezeBeforeLaunch({ dataDir: DATA_DIR }), (message) => log('[freeze] ' + message));
   const nodeBin = path.join(SCRIPTS_DIR, 'runtime', 'node', 'node.exe');
   if (!fs.existsSync(nodeBin)) throw new Error('安装文件不完整：缺少内置 Node.js');
 
@@ -1741,6 +1745,7 @@ if (require.main === module && process.env.WBSWITCH_NATIVE_LAUNCHER === '1') {
   // 探测耗时让 Windows Terminal 看起来像“空白无响应”；同一行也会落到 launcher.log。
   try { fs.mkdirSync(DATA_DIR, { recursive: true }); } catch (_) {}
   log('启动入口: scripts=' + SCRIPTS_DIR + ' data=' + DATA_DIR + ' pid=' + process.pid);
+  logFreezeState(await applyFreezeBeforeLaunch({ dataDir: DATA_DIR }), (message) => log('[freeze] ' + message));
   const nodeBin = findNode();
   if (!nodeBin) {
     log('未找到 Node.js（需 .workbuddy\\binaries 托管 node 或 PATH 中的 node）');

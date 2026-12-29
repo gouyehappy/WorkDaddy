@@ -224,6 +224,8 @@ const BUILD_RUNTIME_FILES = [
   'win-launcher.js', 'windows-installer-launch.js', 'platform.js', 'ui-port.js',
   'token-refresh.js', 'token-stats.js', 'primary-account.js',
   'atomic-file-write.js', 'account-credit-cache.js',
+  'version-freeze-config.js', 'version-freeze-detector.js', 'version-freeze-core.js',
+  'freeze-toast-guard.js',
   'automation.js', 'automation-runtime.js', 'automation-compatibility.js',
   'automation-discovery.js', 'automation-likes.js', 'automation-model.js',
   'automation-packages.js', 'automation-transfer.js', 'automation-zip.js',

@@ -220,6 +220,13 @@ const { createAutomationLikesClient } = require('./automation-likes.js');
 const { createAutomationNotifier } = require('./toast-options.js');
 const { runCompletionReport, probeAccountCompletion } = require('./completion-report.js');
 const { createPrimaryAccountStore } = require('./primary-account.js');
+const {
+  createFreezeCore,
+  PATROL_INTERVAL_MS,
+  RESTORE_CONFLICT_CHECK_MS,
+} = require('./version-freeze-core.js');
+const { redactFreezeText } = require('./version-freeze-config.js');
+const { isSupportedVersion: isFreezeAutoEnableVersion } = require('./version-freeze-detector.js');
 const PROFILE = getProfile();
 const DATA_DIR = defaultDataDir();
 const codeBuddyFiles = PROFILE.kind === 'codebuddy' ? createCodeBuddyFiles({root: PROFILE.historyRoot, sync:sessionSync}) : null;
@@ -462,8 +469,11 @@ const primaryAccountStore = createPrimaryAccountStore(DATA_DIR, (uid) => fs.exis
 //         （带新 accountSnapshot / sessionStorage），失败才回退冷重启。
 // 1.2.22：会话同步加速——默认并发 8（可用 WBSWITCH_AUTO_COPY_CONCURRENCY）、
 //         projects 列表缓存、meta 紧凑写入、非活跃会话跳过冲突退避。
-const DAEMON_VERSION = '1.2.23';
-const DAEMON_BUILD_ID = 'release-1.2.23-20261215-sync-mirror-fill';
+// 1.2.24：版本保护 / 关闭更新推送——L1 settings.json 原子锁 + L2 版本化二进制锁定、
+//         60s 巡检重放、暂存更新手动隔离、daemon 更新推送门控、关于页保护卡片。
+// 1.2.25：L1 主锁修正为官方 app-config.json、CDP 品牌版本优先、官方更新 toast 封禁守卫。
+const DAEMON_VERSION = '1.2.26';
+const DAEMON_BUILD_ID = 'release-1.2.26-20261226-sidebar-update-guard';
 const usageReporter = createUsageReporter({ profile: PROFILE.id, version: DAEMON_VERSION });
 configureAutomationRuntime({version: DAEMON_VERSION, profileId: PROFILE.id, platform: process.platform});
 const automationDiscovery = createAutomationDiscovery({
@@ -497,6 +507,19 @@ const PROFILE_CDP_PORT = { 'workbuddy-cn': 9222, 'workbuddy-ai': 9223, 'codebudd
 const CDP_PORT_HINT = process.env.WBSWITCH_CDP_PORT
   ? parseInt(process.env.WBSWITCH_CDP_PORT, 10)
   : (Number(PROFILE.cdp && PROFILE.cdp.port) || PROFILE_CDP_PORT[PROFILE.id] || null);
+// 版本保护核心：与启动前置钩子共享同一 SSOT（%APPDATA%\WorkDaddy\freeze-update.json）
+const freezeCore = createFreezeCore({
+  dataDir: DATA_DIR,
+  profileId: PROFILE.id,
+  platform: process.platform,
+  cdpPort: CDP_PORT_HINT,
+  rootInstallDir: process.platform === 'win32'
+    ? (process.env.WBSWITCH_WORKBUDDY_ROOT || 'D:\\software\\WorkBuddy')
+    : undefined,
+});
+function gateOwnUpdateCheck() {
+  try { return freezeCore.isEnabled(); } catch (_) { return false; }
+}
 const CDP_PORT_FILE = path.join(DATA_DIR, 'cdp-port.json');
 const UI_PORT_FILE = path.join(DATA_DIR, 'ui-port.json');
 const API_TOKEN_FILE = path.join(DATA_DIR, '.api-token');
@@ -898,6 +921,16 @@ function makeUpdateCandidate(source, rel, order) {
 
 // 检查更新：同时请求所有更新源，选择最高版本（同版本优先有包），结果写缓存。
 function checkUpdate(force) {
+  // 版本保护开启时：禁用 WorkDaddy 自身 6h 定时更新与启动检查，也不发 GitHub/Gitee 请求
+  if (gateOwnUpdateCheck()) {
+    updateState.status = 'idle';
+    updateState.hasUpdate = false;
+    updateState.latest = DAEMON_VERSION;
+    updateState.message = '版本保护已开启，已暂停更新推送';
+    updateState.checkedAt = Date.now();
+    updateDebug('freeze-skip', { force: !!force, current: DAEMON_VERSION });
+    return Promise.resolve(updateState);
+  }
   // Linux 暂不提供自动更新。直接返回「无更新」，避免误下载 macOS 的 dmg。
   if (IS_LINUX) {
     updateState.status = 'idle';
@@ -4629,6 +4662,13 @@ function buildInjectScript() {
   const toastScript = fs.readFileSync(path.join(__dirname, 'toast-runtime.js'), 'utf8');
   const compatScript = fs.readFileSync(path.join(__dirname, 'workbuddy-compat.js'), 'utf8');
   let injectScript = fs.readFileSync(path.join(__dirname, 'inject.js'), 'utf8');
+  // 官方更新弹窗与侧边栏更新卡片封禁守卫：拼入 build() 顶部，fail-closed 注入即生效
+  const guardAnchor = '    var registerDisposer = lifecycle.registerDisposer;';
+  if (!injectScript.includes(guardAnchor)) {
+    throw new Error('官方更新弹窗封禁守卫注入锚点不存在');
+  }
+  const freezeToastGuardCode = fs.readFileSync(path.join(__dirname, 'freeze-toast-guard.js'), 'utf8');
+  injectScript = injectScript.replace(guardAnchor, guardAnchor + '\n' + freezeToastGuardCode);
   const anchor = 'return { destroy: lifecycle.destroy, alive: lifecycle.alive };';
   if (!injectScript.includes(anchor)) {
     throw new Error('自动化拾取器注入锚点不存在');
@@ -6856,6 +6896,25 @@ function hasApiToken(req) {
   const expected = Buffer.from(API_TOKEN, 'utf8');
   const actual = Buffer.from(supplied, 'utf8');
   return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+}
+
+const FREEZE_ERROR_CODES = new Set([
+  'FREEZE_CONFIRM_REQUIRED',
+  'FREEZE_TARGET_MISSING',
+  'FREEZE_INVALID_VERSION',
+  'FREEZE_SETTINGS_WRITE_FAILED',
+  'FREEZE_TARGET_WRITE_FAILED',
+  'FREEZE_RESTORE_CONFLICT',
+  'FREEZE_QUARANTINE_FAILED',
+  'FREEZE_PERMISSION_DENIED',
+  'FREEZE_NOT_SUPPORTED',
+]);
+
+function freezeErrorResponse(res, error, extra = {}) {
+  const code = FREEZE_ERROR_CODES.has(error && error.code) ? error.code : 'FREEZE_INTERNAL_ERROR';
+  const status = (error && error.httpStatus) || 500;
+  const message = redactFreezeText((error && error.message) || '版本保护操作失败');
+  return json(res, status, { ok: false, code, error: message, message, ...extra });
 }
 
 function isApiRequestAuthorized(req, p) {
@@ -11933,15 +11992,97 @@ function handleApi(req, res) {
     });
   }
 
+  // 版本保护 API：全部需 X-WorkDaddy-Token（不加入 PUBLIC_API_PATHS）
+  if (p.startsWith('/api/freeze-')) {
+    if (process.platform !== 'win32') {
+      return json(res, 400, { ok: false, code: 'FREEZE_NOT_SUPPORTED', error: '版本保护仅支持 Windows 平台' });
+    }
+    if (req.method === 'GET' && p === '/api/freeze-status') {
+      try {
+        return json(res, 200, { ok: true, code: 'OK', data: freezeCore.getStatus() });
+      } catch (error) { return freezeErrorResponse(res, error); }
+    }
+    if (req.method === 'GET' && p === '/api/freeze-diagnostics') {
+      try {
+        return json(res, 200, { ok: true, code: 'OK', data: freezeCore.getDiagnostics() });
+      } catch (error) { return freezeErrorResponse(res, error); }
+    }
+    if (req.method === 'POST' && p === '/api/freeze-toggle') {
+      return readBody(req).then((body) => {
+        const enabled = !!(body && body.enabled === true);
+        const confirmRisk = !!(body && body.confirmRisk === true);
+        const requestedVersion = body && body.lockedVersion ? String(body.lockedVersion).trim() : '';
+        if (!enabled && !confirmRisk) {
+          return json(res, 409, {
+            ok: false,
+            code: 'FREEZE_CONFIRM_REQUIRED',
+            error: '关闭版本保护会恢复官方自动更新，可能触发错误码 3，请先确认风险',
+          });
+        }
+        if (enabled) {
+          const status = freezeCore.getStatus();
+          const candidate = requestedVersion || status.runningVersion || status.rootPointerVersion;
+          if (candidate && !isFreezeAutoEnableVersion(candidate) && !confirmRisk) {
+            return json(res, 409, {
+              ok: false,
+              code: 'FREEZE_CONFIRM_REQUIRED',
+              error: '当前版本不属于 5.13.x，开启锁定需确认 CDP 不可用风险并指定锁定版本',
+            });
+          }
+          const data = freezeCore.applyFreeze({
+            lockedVersion: requestedVersion || undefined,
+            runningVersion: status.runningVersion,
+          });
+          return json(res, 200, { ok: true, code: 'OK', data, message: `版本保护已生效：锁定 ${data.lockedVersion}` });
+        }
+        return freezeCore.restoreFreeze({ verifyAfterMs: RESTORE_CONFLICT_CHECK_MS })
+          .then((data) => json(res, 200, { ok: true, code: 'OK', data, message: '版本保护已关闭，原配置已还原' }));
+      }).catch((error) => freezeErrorResponse(res, error));
+    }
+    if (req.method === 'POST' && p === '/api/freeze-reapply') {
+      try {
+        const status = freezeCore.getStatus();
+        const data = freezeCore.applyFreeze({
+          lockedVersion: status.lockedVersion || undefined,
+          runningVersion: status.runningVersion,
+        });
+        return json(res, 200, { ok: true, code: 'OK', data, message: '版本保护已重新应用' });
+      } catch (error) { return freezeErrorResponse(res, error); }
+    }
+    if (req.method === 'POST' && p === '/api/freeze-quarantine') {
+      return readBody(req).then((body) => {
+        const data = freezeCore.quarantineStaged(body && body.confirm === true);
+        const failedDetails = (data.failed || []).map((f) => `${f.path}（${f.code}：${f.reason}）`).join(' | ');
+        const message = `已隔离 ${data.moved.length} 项暂存更新` +
+          (data.failed && data.failed.length ? `，失败 ${data.failed.length} 项：${failedDetails}` : '');
+        return json(res, 200, { ok: true, code: 'OK', data, message });
+      }).catch((error) => freezeErrorResponse(res, error, {
+        failed: (error && error.failed) || [],
+        moved: (error && error.moved) || [],
+      }));
+    }
+    return json(res, 404, { ok: false, code: 'FREEZE_ROUTE_NOT_FOUND', error: '未知版本保护接口' });
+  }
+
   // 自动更新：检查（GET /api/update-check，force=1 强制刷新）→ 下载（POST /api/update-download）→ 状态（GET /api/update-status）→ 安装（POST /api/update-apply）
   if (IS_PORTABLE_WIN && ['/api/update-download', '/api/update-apply'].includes(p)) {
     return json(res, 409, { ok: false, error: '便携版请从发布页手动下载新版 ZIP' });
   }
   if (req.method === 'GET' && p === '/api/update-check') {
+    if (gateOwnUpdateCheck()) {
+      return json(res, 200, {
+        ok: true,
+        frozen: true,
+        hasUpdate: false,
+        current: DAEMON_VERSION,
+        message: '版本保护已开启，已暂停更新推送',
+      });
+    }
     const force = url.searchParams.get('force') === '1';
     return Promise.resolve(checkUpdate(force)).then((st) =>
       json(res, 200, {
         ok: true,
+        frozen: false,
         current: DAEMON_VERSION,
         latest: st.latest,
         hasUpdate: st.hasUpdate,
@@ -11983,35 +12124,53 @@ function handleApi(req, res) {
     return json(res, 200, status);
   }
   if (req.method === 'POST' && p === '/api/update-download') {
-    if (IS_LINUX) return json(res, 200, { ok: false, started: false, error: '当前平台（Linux）暂不支持自动更新' });
-    updateState.error = null;
-    downloadUpdate().then(() => {
-      log('[update] 后台下载任务完成');
-    }).catch((e) => {
-      updateState.error = e.message;
-      updateState.message = '下载失败';
-    });
-    return json(res, 202, {
-      ok: true,
-      started: true,
-      status: updateState.status,
-      progress: updateState.progress,
-      downloadedBytes: updateState.downloadedBytes,
-      totalBytes: updateState.totalBytes,
-    });
+    const runDownload = () => {
+      if (IS_LINUX) return json(res, 200, { ok: false, started: false, error: '当前平台（Linux）暂不支持自动更新' });
+      updateState.error = null;
+      downloadUpdate().then(() => {
+        log('[update] 后台下载任务完成');
+      }).catch((e) => {
+        updateState.error = e.message;
+        updateState.message = '下载失败';
+      });
+      return json(res, 202, {
+        ok: true,
+        started: true,
+        status: updateState.status,
+        progress: updateState.progress,
+        downloadedBytes: updateState.downloadedBytes,
+        totalBytes: updateState.totalBytes,
+      });
+    };
+    if (!gateOwnUpdateCheck()) return runDownload();
+    return readBody(req).then((body) => {
+      if (!(body && body.confirmOverride === true)) {
+        return json(res, 409, { ok: false, code: 'FREEZE_ACTIVE', error: '版本保护已开启，需先关闭版本保护或确认临时解除' });
+      }
+      return freezeCore.restoreFreeze({ verifyAfterMs: 0 }).then(runDownload);
+    }).catch((error) => freezeErrorResponse(res, error));
   }
   if (req.method === 'POST' && p === '/api/update-apply') {
-    if (IS_LINUX) return json(res, 200, { ok: false, error: '当前平台（Linux）暂不支持自动更新' });
-    return applyUpdate()
-      .then((r) => json(res, 200, { ...r, attemptId: updateState.attemptId, applyLog: path.join(UPDATE_DIR, 'apply.log'), debugLog: UPDATE_DEBUG_LOG }))
-      .catch((e) => json(res, 200, {
-        ok: false,
-        error: e.message,
-        status: updateState.status,
-        attemptId: updateState.attemptId,
-        applyLog: path.join(UPDATE_DIR, 'apply.log'),
-        debugLog: UPDATE_DEBUG_LOG,
-      }));
+    const runApply = () => {
+      if (IS_LINUX) return json(res, 200, { ok: false, error: '当前平台（Linux）暂不支持自动更新' });
+      return applyUpdate()
+        .then((r) => json(res, 200, { ...r, attemptId: updateState.attemptId, applyLog: path.join(UPDATE_DIR, 'apply.log'), debugLog: UPDATE_DEBUG_LOG }))
+        .catch((e) => json(res, 200, {
+          ok: false,
+          error: e.message,
+          status: updateState.status,
+          attemptId: updateState.attemptId,
+          applyLog: path.join(UPDATE_DIR, 'apply.log'),
+          debugLog: UPDATE_DEBUG_LOG,
+        }));
+    };
+    if (!gateOwnUpdateCheck()) return runApply();
+    return readBody(req).then((body) => {
+      if (!(body && body.confirmOverride === true)) {
+        return json(res, 409, { ok: false, code: 'FREEZE_ACTIVE', error: '版本保护已开启，需先关闭版本保护或确认临时解除' });
+      }
+      return freezeCore.restoreFreeze({ verifyAfterMs: 0 }).then(runApply);
+    }).catch((error) => freezeErrorResponse(res, error));
   }
 
   // 暂存卡死诊断：注入脚本上报的面包屑/错误栈，仅写 daemon 日志（崩溃排查用）
@@ -12725,8 +12884,28 @@ accountTokenKeepaliveTimer.unref && accountTokenKeepaliveTimer.unref();
 // 自动更新：启动时检查一次（延迟 8s 等网络就绪），之后每 6 小时一次
 if (!IS_PORTABLE_WIN) {
   setTimeout(() => { checkUpdate(true).catch(() => {}); }, 8000);
-  updateTimer = setInterval(() => { checkUpdate(false).catch(() => {}); }, UPDATE_CHECK_INTERVAL);
+  updateTimer = setInterval(() => {
+    if (gateOwnUpdateCheck()) {
+      updateDebug('freeze-skip', { stage: 'updateTimer', current: DAEMON_VERSION });
+      return;
+    }
+    checkUpdate(false).catch(() => {});
+  }, UPDATE_CHECK_INTERVAL);
   updateTimer.unref && updateTimer.unref();
+}
+// 版本保护：启动即巡检 + 每 60 秒巡检重放（≤5min 要求）
+if (process.platform === 'win32') {
+  try { freezeCore.patrol(); } catch (error) { updateDebug('freeze-patrol-error', { error: error.message }); }
+  const freezePatrolTimer = setInterval(() => {
+    try {
+      freezeCore.refreshObservation()
+        .then(() => freezeCore.patrol())
+        .catch(() => freezeCore.patrol());
+    } catch (error) {
+      updateDebug('freeze-patrol-error', { error: error.message });
+    }
+  }, PATROL_INTERVAL_MS);
+  freezePatrolTimer.unref && freezePatrolTimer.unref();
 }
 
 process.on('SIGTERM', () => {

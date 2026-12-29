@@ -1,0 +1,103 @@
+{
+  "active": {
+    "enabled": true,
+    "status": "active",
+    "lockedVersion": "5.13.2",
+    "lockedBinary": "D:\\software\\WorkBuddy\\versions\\5.13.2\\WorkBuddy-app.exe",
+    "runningVersion": "5.13.2",
+    "runningBinary": "D:\\software\\WorkBuddy\\versions\\5.13.2\\WorkBuddy-app.exe",
+    "rootPointerVersion": "5.14.1",
+    "settingsOk": true,
+    "settings": {
+      "startupForceAutoUpdate": false,
+      "startupForceAutoUpdateSystemDefault": false
+    },
+    "stagedUpdates": [],
+    "lastBreach": null,
+    "lastAppliedAt": "2026-12-25T09:10:00.000Z",
+    "lastVerifiedAt": "2026-12-25T09:12:30.000Z",
+    "logFile": "C:\\Users\\phenixan\\AppData\\Roaming\\WorkDaddy\\freeze-update.log",
+    "recommendedActions": []
+  },
+  "degraded": {
+    "enabled": true,
+    "status": "degraded",
+    "lockedVersion": "5.13.2",
+    "lockedBinary": "D:\\software\\WorkBuddy\\versions\\5.13.2\\WorkBuddy-app.exe",
+    "runningVersion": "5.13.2",
+    "runningBinary": "D:\\software\\WorkBuddy\\versions\\5.13.2\\WorkBuddy-app.exe",
+    "rootPointerVersion": "5.13.2",
+    "settingsOk": true,
+    "settings": {
+      "startupForceAutoUpdate": false,
+      "startupForceAutoUpdateSystemDefault": false
+    },
+    "stagedUpdates": [
+      {
+        "path": "C:\\Users\\phenixan\\AppData\\Local\\Temp\\workbuddy-update-x64-workbuddy\\versioned-x64\\WorkBuddy-Versioned-5.14.1.zip",
+        "type": "zip",
+        "version": "5.14.1",
+        "sizeBytes": 660000000,
+        "safeToQuarantine": true,
+        "reason": "官方更新暂存压缩包，可移入隔离目录"
+      }
+    ],
+    "lastBreach": {
+      "code": "staged-update-found",
+      "message": "检测到已下载或已解压的暂存更新",
+      "at": "2026-12-25T09:20:00.000Z",
+      "detail": "发现 1 项暂存更新（未自动删除）",
+      "actions": ["清理暂存更新", "查看诊断"]
+    },
+    "lastAppliedAt": "2026-12-25T09:10:00.000Z",
+    "lastVerifiedAt": "2026-12-25T09:20:00.000Z",
+    "logFile": "C:\\Users\\phenixan\\AppData\\Roaming\\WorkDaddy\\freeze-update.log",
+    "recommendedActions": ["清理暂存更新", "查看诊断"]
+  },
+  "breached": {
+    "enabled": true,
+    "status": "breached",
+    "lockedVersion": "5.13.2",
+    "lockedBinary": "D:\\software\\WorkBuddy\\versions\\5.13.2\\WorkBuddy-app.exe",
+    "runningVersion": "5.13.2",
+    "runningBinary": "D:\\software\\WorkBuddy\\versions\\5.13.2\\WorkBuddy-app.exe",
+    "rootPointerVersion": "5.14.1",
+    "settingsOk": false,
+    "settings": {
+      "startupForceAutoUpdate": true,
+      "startupForceAutoUpdateSystemDefault": false
+    },
+    "stagedUpdates": [],
+    "lastBreach": {
+      "code": "root-pointer-flipped",
+      "message": "官方安装根指针已翻转到新版本",
+      "at": "2026-12-25T09:30:00.000Z",
+      "detail": "根指针 5.14.1 高于锁定版本 5.13.2（L2 仍锁定运行版本）",
+      "actions": ["重新应用冻结", "清理暂存更新", "查看诊断"]
+    },
+    "lastAppliedAt": "2026-12-25T09:10:00.000Z",
+    "lastVerifiedAt": "2026-12-25T09:30:00.000Z",
+    "logFile": "C:\\Users\\phenixan\\AppData\\Roaming\\WorkDaddy\\freeze-update.log",
+    "recommendedActions": ["重新应用冻结", "清理暂存更新", "查看诊断"]
+  },
+  "disabled": {
+    "enabled": false,
+    "status": "disabled",
+    "lockedVersion": "",
+    "lockedBinary": "",
+    "runningVersion": "5.13.2",
+    "runningBinary": "",
+    "rootPointerVersion": "5.14.1",
+    "settingsOk": true,
+    "settings": {
+      "startupForceAutoUpdate": false,
+      "startupForceAutoUpdateSystemDefault": false
+    },
+    "stagedUpdates": [],
+    "lastBreach": null,
+    "lastAppliedAt": null,
+    "lastVerifiedAt": null,
+    "logFile": "C:\\Users\\phenixan\\AppData\\Roaming\\WorkDaddy\\freeze-update.log",
+    "recommendedActions": []
+  }
+}
